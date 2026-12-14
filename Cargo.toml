@@ -1,0 +1,36 @@
+[package]
+name = "jade-wallet"
+version = "0.0.1"
+edition = "2021"
+description = "Graphical Bitcoin wallet: BDK sync, Blockstream Jade signing over USB or an emulator on TCP, Esplora broadcast"
+license = "MIT"
+authors = ["Valerio Vaccaro"]
+repository = "https://github.com/valerio-vaccaro/JadeW"
+homepage = "https://github.com/valerio-vaccaro/JadeW"
+documentation = "https://valerio-vaccaro.github.io/JadeW/"
+readme = "README.md"
+keywords = ["bitcoin", "wallet", "bdk", "blockstream-jade", "hardware-wallet"]
+categories = ["cryptography::cryptocurrencies"]
+exclude = ["/docs", "/.github"]
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+egui-phosphor = "0.7"
+
+bdk_wallet = { version = "1.2", features = ["file_store"] }
+bdk_esplora = { version = "0.20", features = ["blocking", "std"] }
+bdk_file_store = "0.18"
+
+serialport = "4"
+serde = { version = "1", features = ["derive"] }
+serde_cbor = "0.11"
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+anyhow = "1"
+base64 = "0.22"
+qrcode = "0.14"
+image = { version = "0.25", default-features = false }
+
+[profile.release]
+opt-level = 2

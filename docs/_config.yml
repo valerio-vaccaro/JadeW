@@ -1,0 +1,17 @@
+title: Jade Wallet
+description: >-
+  Graphical Bitcoin wallet: BDK sync, Blockstream Jade signing over USB
+  serial or an emulator on TCP, Esplora broadcast.
+url: https://valerio-vaccaro.github.io
+baseurl: /JadeW
+repository: valerio-vaccaro/JadeW
+theme: minima
+plugins:
+  - jekyll-relative-links
+header_pages:
+  - install.md
+  - interface.md
+  - wallet.md
+  - emulator.md
+  - screenshots.md
+  - troubleshooting.md

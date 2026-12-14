@@ -1,0 +1,199 @@
+# Jade Wallet
+
+A Rust graphical Bitcoin wallet that talks to a Blockstream Jade over USB
+serial, or to an emulated Jade over TCP. The Jade holds the keys and signs. This app holds only public keys.
+
+Documentation: <https://valerio-vaccaro.github.io/JadeW/>
+
+![Overview tab](https://raw.githubusercontent.com/valerio-vaccaro/JadeW/main/docs/screenshots/overview.png)
+
+Built with egui/eframe for the window, BDK (`bdk_wallet`) for the
+watch-only wallet, Esplora for sync and broadcast, and a small CBOR client
+for the Jade protocol.
+
+## What it does
+
+1. Connect to a Jade on a serial port (115200 baud, CBOR RPC), or to the
+   Jade QEMU emulator on a TCP port (same CBOR RPC).
+2. Unlock it with `auth_user`. You type the PIN on the Jade itself. If the
+   Jade asks for the blind PIN server, the app forwards the opaque payload
+   to the PIN server and passes the reply back with `pin`. When the Jade
+   sends no PIN URL, the default `https://jadepin.blockstream.com/get_pin` is used.
+3. Read the master xpub and the BIP84 account xpub at `m/84'/coin'/0'`
+   with `get_xpub`. Build a watch-only BDK descriptor from them:
+   `wpkh([fingerprint/84'/coin'/0']xpub/0/*)` and the `/1/*` change branch.
+4. Sync the wallet with an Esplora server. The first sync is a full scan.
+   Later syncs use revealed scripts only. The wallet is saved under
+   `~/.jade-wallet/wallet-<network>-<kind>-a<account>-<fingerprint>.db`.
+   The log shows sync progress: the Esplora tip height first, then the
+   scan stage, elapsed seconds, and a heartbeat line every 5 seconds
+   while Esplora is slow to answer. Sync runs on its own thread, so
+   closing the app cancels the sync, closes the Jade port, and stops
+   the worker instead of leaving it running. A cancelled sync never
+   applies or saves a half-fetched update.
+5. Show the balance, a receive address, and the transaction list. You can
+   reveal a new address and confirm it on the Jade screen with
+   `get_receive_address`.
+6. Build a PSBT with BDK, send it to the Jade with `sign_psbt`, finalize
+   it with BDK, and show the signed transaction. Fragmented Jade replies
+   (`seqnum`/`seqlen` plus `get_extended_data`) are joined for you.
+7. Broadcast the signed transaction through Esplora when you press the
+   broadcast button. Nothing is broadcast before that.
+
+## Build and run
+
+You need Rust. On Linux you also need the OpenSSL and libudev development
+files (`libssl-dev` and `libudev-dev` on Debian and Ubuntu), and access to
+the serial device. Your user
+usually must be in the `dialout` group for `/dev/ttyUSB*` or
+`/dev/ttyACM*`.
+
+```sh
+cargo run --release
+```
+
+If your Cargo home is read-only, set a writable one first:
+
+```sh
+CARGO_HOME=/tmp/cargo-home cargo run --release
+```
+
+To install the `jade-wallet` binary with Cargo instead of running it
+from the source tree, see
+[Installing via Cargo](docs/install.md).
+
+## Emulated Jade over TCP
+
+Start the [Jade QEMU emulator](docs/emulator.md), then:
+
+```sh
+cargo run --release -- --tcp                    # localhost:30121
+cargo run --release -- --tcp=192.168.1.20:30121
+```
+
+You can also choose "Emulator (TCP)" in the left panel. This is for testing
+only: an emulator has no secure hardware and the TCP link is not encrypted.
+
+## Networks
+
+| Network | BDK network | Jade network | Default Esplora server |
+| --- | --- | --- | --- |
+| Mainnet | `Bitcoin` | `mainnet` | `https://mempool.space/api` |
+| Testnet v3 | `Testnet` | `testnet` | `https://mempool.space/testnet/api` |
+| Testnet v4 | `Testnet4` | `testnet` | `https://mempool.space/testnet4/api` |
+| Signet | `Signet` | `testnet` | `https://mempool.space/signet/api` |
+
+Jade firmware only knows mainnet and testnet, so testnet v3, testnet v4 and
+signet all use Jade `testnet`. They share testnet keys and `tb1` addresses.
+BDK and the Esplora server keep the three chains apart, and each one gets
+its own wallet file. The Jade must allow test networks for the last three.
+You can edit the Esplora server per network in the left panel. Disconnect
+before you change network.
+
+## Screenshots
+
+Demo mode with sample Signet data, also handy for UI work without a Jade:
+
+```sh
+cargo run -- --demo --tab=send
+```
+
+- [Connect over USB](docs/screenshots/connect-serial.png)
+- [Connect to an emulator](docs/screenshots/connect-tcp.png)
+- [Connected to an emulated Jade](docs/screenshots/emulator.png)
+- [Overview](docs/screenshots/overview.png)
+- [Receive](docs/screenshots/receive.png)
+- [Send](docs/screenshots/send.png)
+- [Transactions](docs/screenshots/transactions.png)
+
+For a description of every window area and for installation with
+Cargo, see the documentation site sources in [docs/](docs/index.md):
+[interface](docs/interface.md), [install](docs/install.md),
+[wallet guide](docs/wallet.md), [emulator](docs/emulator.md),
+[screenshots](docs/screenshots.md) and
+[troubleshooting](docs/troubleshooting.md). The same pages are published with
+GitHub Pages from the `docs/` folder.
+
+## Address types and subaccounts
+
+Pick the address type and subaccount (the `account'` path element) before
+you connect. Each type and account gets its own wallet file and its own
+account xpub from the Jade.
+
+| Type | Path | Descriptor | Jade variant |
+| --- | --- | --- | --- |
+| Legacy (BIP44) | `m/44'/coin'/account'` | `pkh(...)` | `pkh(k)` |
+| Nested SegWit (BIP49) | `m/49'/coin'/account'` | `sh(wpkh(...))` | `sh(wpkh(k))` |
+| Native SegWit (BIP84) | `m/84'/coin'/account'` | `wpkh(...)` | `wpkh(k)` |
+| Taproot (BIP86) | `m/86'/coin'/account'` | `tr(...)` | `tr(k)` |
+
+The Receive tab shows the current address plus the first 10 derived
+external addresses, with revealed or new state, copy, and per-address
+"Verify on Jade". "Derive 10 more addresses" extends the list by 10, up to
+200. Taproot signing needs recent Jade firmware.
+
+## Security
+
+Fixed in this app:
+
+- PIN server and Esplora URLs must be HTTPS. Plain HTTP is allowed only
+  for localhost. Onion PIN URLs are skipped, because there is no Tor here,
+  and the default HTTPS PIN server is used instead.
+- PIN server replies are never written to the log or into error text.
+- The wallet folder `~/.jade-wallet` is set to owner-only (`0700`) on
+  Unix, because an xpub lets anyone watch all of your addresses.
+- Before the Jade signs, the Send flow logs and later shows every output
+  and the fee. Still check amounts and addresses on the Jade screen,
+  because that screen is the final check.
+- Demo mode is labelled "DEMO · sample data" in the header.
+- The Jade card tells you to compare the fingerprint with your Jade and
+  backup. A fake device could give you an attacker's xpub, and this check
+  is how you catch that.
+
+Still true by design:
+
+- The Esplora server sees your addresses and can lie about balances. Use
+  a server you trust, or your own Esplora on localhost.
+- Keys never leave the Jade, and this app stores only public keys.
+
+## Interface
+
+The window has a header with a live connection pill, a left panel for the
+connection, network and Jade and wallet cards, and tabs for Overview, Receive,
+Send and Transactions. The log sits at the bottom. Small animations show
+the app is alive: a breathing Jade logo, a pulsing status dot, a shimmer
+bar while work runs, tab changes that fade and rise, and a balance counter
+that counts to the new value after a sync.
+
+## Use
+
+1. Plug in the Jade and turn it on, or start an emulator.
+2. Pick the serial port or emulator address, and the network. Check the Esplora URL.
+3. Press "Connect & unlock Jade" and enter the PIN on the Jade.
+4. Press "Sync wallet".
+5. To send, open the Send tab. Enter an address, an amount in BTC, and a
+   fee in sat/vB. Press "Build PSBT & sign with Jade" and confirm on the Jade.
+6. Check the signed transaction, then press "Broadcast transaction".
+
+## Notes and limits
+
+- Single-sig only. No multisig, no Liquid.
+- The Jade must already be set up with a wallet. This app does not create
+  or restore a seed on the device.
+- Signing needs a Jade firmware with `sign_psbt`. Recent firmware has it.
+- The Esplora URL must match the network. A wrong server gives a wrong sync.
+- `tests/emulator.rs` tests unlock, addresses and signing end to end
+  against a running emulator. It is ignored by default; see the
+  [emulator page](docs/emulator.md#automated-test). USB serial has no
+  automated device test.
+
+## Layout
+
+- `src/main.rs` — egui window and a worker thread that owns the Jade and wallet.
+- `src/jade.rs` — Jade CBOR client over serial or TCP: version, unlock, xpub, address, `sign_psbt`.
+- `src/wallet.rs` — BDK wallet: descriptors, sync, PSBT build, finalize, broadcast.
+- `tests/emulator.rs` — end-to-end test against a Jade emulator.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
