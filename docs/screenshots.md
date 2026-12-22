@@ -9,6 +9,10 @@ The [interface page](interface.md) explains every control.
 
 ![Disconnected window with the USB serial settings](screenshots/connect-serial.png)
 
+## Choose a timelock
+
+![Timelock card with an absolute date](screenshots/timelock.png)
+
 ## Connect to an emulator
 
 ![Disconnected window with the emulator settings](screenshots/connect-tcp.png)
@@ -38,6 +42,10 @@ needs no Jade. The addresses and transactions are made up.
 ### Send
 
 ![Send tab](screenshots/send.png)
+
+### Coins
+
+![Coins tab](screenshots/coins.png)
 
 ### Transactions
 

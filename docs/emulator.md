@@ -77,7 +77,7 @@ ssh -L 30121:localhost:30121 user@emulator-host
 
 The repository has an end-to-end test that runs against an emulator. It
 unlocks the Jade, compares addresses, and signs a PSBT for all four address
-types. It needs the unattended build, which confirms every prompt by itself:
+types and all four timelocks. A second test backs up and restores a timelocked wallet. It needs the unattended build, which confirms every prompt by itself:
 
 ```sh
 # in the Jade source tree; --ci is part of the default arguments
@@ -85,7 +85,7 @@ docker build -t jade-qemu-ci -f Dockerfile.qemu .
 docker run --rm -it -p 127.0.0.1:30121:30121 jade-qemu-ci
 
 # in the JadeW source tree
-JADE_TCP=localhost:30121 cargo test --test emulator -- --ignored
+JADE_TCP=localhost:30121 cargo test -- --ignored --test-threads=1
 ```
 
 The test loads a public test mnemonic into the emulator with

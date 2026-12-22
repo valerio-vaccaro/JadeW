@@ -1,3 +1,6 @@
+// No console window next to the app on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use jade_wallet::jade;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Rounding, Stroke, Vec2};
@@ -7,7 +10,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use bdk_wallet::psbt::PsbtUtils as _;
 use egui_phosphor::regular as icon;
-use jade_wallet::wallet::{account_path, account_path_string, esplora_tip_height, fingerprint_of_master_xpub, format_btc, format_unix_time, parse_btc_amount, AddrKind, AppWallet, Net};
+use jade_wallet::saved::{export_backup, import_backup, SavedWallet, SavedWallets};
+use jade_wallet::timelock::{format_duration, parse_duration, parse_time, CoinStatus, Timelock};
+use jade_wallet::wallet::{esplora_tip_height, fingerprint_of_master_xpub, format_btc, format_unix_time, parse_btc_amount, wallet_path, wallet_path_string, AddrKind, AppWallet, Coin, Net, WalletSpec};
 
 // ---------- theme ----------
 
@@ -47,6 +52,9 @@ fn setup_style(ctx: &egui::Context) {
     style.spacing.window_margin = egui::Margin::same(12.0);
     ctx.set_style(style);
 }
+
+/// App version, from Cargo.toml.
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     // Stretch over the full width the parent offers, at any window size,
@@ -132,7 +140,16 @@ fn short_txid(txid: &str) -> String {
 // ---------- worker ----------
 
 enum Command {
-    Connect { device: String, net: Net, esplora_url: String, kind: AddrKind, account: u32 },
+    /// Open the wallet these settings describe, or attach the Jade to the
+    /// wallet that is already open (the settings are then ignored).
+    Connect { device: String, net: Net, esplora_url: String, kind: AddrKind, account: u32, timelock: Option<Timelock> },
+    ListSaved,
+    /// Open a saved wallet without a Jade.
+    OpenSaved { name: String },
+    SaveWallet { name: String },
+    RemoveSaved { name: String },
+    ExportBackup { path: String },
+    ImportBackup { input: String, net: Net },
     Sync,
     AbortSync,
     CheckEsplora { url: String },
@@ -152,8 +169,13 @@ enum Event {
     Log(String),
     Busy(bool),
     SyncState(bool),
-    Connected { state: String, info: jade::JadeDeviceInfo, fingerprint: String, account_xpub: String },
-    Wallet { balance_sat: u64, address: String, address_index: u32, addresses: Vec<(u32, String, bool)>, txs: Vec<(String, i64, Option<u64>, Option<u64>, Option<u64>)> },
+    Connected { state: String, info: jade::JadeDeviceInfo },
+    /// A wallet is open, with or without a Jade.
+    Opened { spec: WalletSpec, esplora_url: String },
+    Saved(Vec<SavedWallet>),
+    BackupWritten(String),
+    Imported,
+    Wallet { balance_sat: u64, coins: Vec<Coin>, address: String, address_index: u32, addresses: Vec<(u32, String, bool)>, txs: Vec<(String, i64, Option<u64>, Option<u64>, Option<u64>)> },
     Signed { txid: String, hex: String, details: String },
     Broadcasted(String),
     Error(String),
@@ -167,11 +189,7 @@ struct SyncDone {
 struct WorkerState {
     jade: Option<jade::JadeClient>,
     wallet: Option<AppWallet>,
-    net: Net,
-    kind: AddrKind,
-    account: u32,
     address_count: u32,
-    fingerprint: String,
     pending_tx: Option<bdk_wallet::bitcoin::Transaction>,
     /// While a sync runs on its own thread: its result channel, its
     /// cancellation flag, and timing for heartbeat log lines. Commands
@@ -186,6 +204,16 @@ struct WorkerState {
 fn wallet_snapshot(w: &AppWallet, address_count: u32) -> Event {
     Event::Wallet {
         balance_sat: w.balance().to_sat(),
+        coins: {
+            // Spendable first, then by release time.
+            let mut coins = w.coins();
+            coins.sort_by_key(|c| match &c.status {
+                CoinStatus::Spendable => (0, 0),
+                CoinStatus::Locked { estimate, .. } => (1, *estimate),
+                CoinStatus::AwaitingConfirmation => (2, 0),
+            });
+            coins
+        },
         address: w.peek_address(w.next_unused_index()),
         address_index: w.next_unused_index(),
         addresses: w
@@ -195,6 +223,119 @@ fn wallet_snapshot(w: &AppWallet, address_count: u32) -> Event {
             .collect(),
         txs: w.transactions(),
     }
+}
+
+/// Unlock the Jade and read the key for a wallet. For timelocked wallets,
+/// also register the descriptor, which the user confirms on the Jade.
+fn unlock_jade(
+    device: &str,
+    net: Net,
+    kind: AddrKind,
+    account: u32,
+    timelock: Option<Timelock>,
+    open: Option<&WalletSpec>,
+    log: &dyn Fn(String),
+) -> anyhow::Result<(jade::JadeClient, WalletSpec)> {
+    log(format!("Opening {device} on {} …", net.display()));
+    let mut client = jade::JadeClient::connect(device)?;
+    log(format!("Jade: {}", serde_json::to_string_pretty(&client.version_info).unwrap_or_default()));
+    if client.jade_state() != "READY" {
+        log("Unlock your Jade: enter the PIN on the device when prompted …".into());
+    }
+    if !net.is_mainnet() {
+        log(format!("Note: {} is presented to the Jade as \"testnet\" (same keys and addresses). The Jade must allow test networks.", net.display()));
+    }
+    client.auth_user(net.jade_name())?;
+    log(format!("Jade unlocked (state: {}).", client.jade_state()));
+    let master_xpub = client.get_xpub(net.jade_name(), &[])?;
+    let spec = WalletSpec {
+        net,
+        fingerprint: fingerprint_of_master_xpub(&master_xpub)?,
+        xpub: client.get_xpub(net.jade_name(), &wallet_path(net, kind, account, timelock))?,
+        kind,
+        account,
+        timelock,
+    };
+    if let Some(open) = open {
+        if *open != spec {
+            anyhow::bail!(
+                "this Jade cannot sign for the open wallet: its fingerprint is {}, the wallet needs {}",
+                spec.fingerprint, open.fingerprint
+            );
+        }
+    }
+    if let Some(reg) = spec.jade_registration() {
+        log(format!("Registering the timelocked wallet as \"{}\". Check the descriptor on the Jade and confirm …\n{}\n@0 = {}", reg.name, reg.template, reg.key));
+        client
+            .register_descriptor(net.jade_name(), &reg.name, &reg.template, &reg.key)
+            .map_err(|e| e.context("the Jade did not register the timelocked wallet (it needs firmware 1.0.30 or later)"))?;
+    }
+    Ok((client, spec))
+}
+
+fn send_saved(tx: &Sender<Event>) -> anyhow::Result<()> {
+    let (wallets, problems) = SavedWallets::open_default()?.list()?;
+    for p in problems {
+        let _ = tx.send(Event::Log(p));
+    }
+    let _ = tx.send(Event::Saved(wallets));
+    Ok(())
+}
+
+/// Commands on saved wallets and backups.
+fn handle_saved(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) -> anyhow::Result<()> {
+    let log = |s: String| {
+        let _ = tx.send(Event::Log(s));
+    };
+    let open_wallet = |st: &WorkerState, name: String| -> anyhow::Result<SavedWallet> {
+        let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
+        Ok(SavedWallet { name, spec: w.spec.clone(), esplora_url: Some(w.esplora_url.clone()) })
+    };
+    match cmd {
+        Command::SaveWallet { name } => {
+            let wallet = open_wallet(st, name.trim().to_string())?;
+            SavedWallets::open_default()?.save(&wallet)?;
+            log(format!("Wallet saved as \"{}\".", wallet.name));
+        }
+        Command::OpenSaved { name } => {
+            if st.wallet.is_some() {
+                anyhow::bail!("Close the open wallet first.");
+            }
+            let saved = SavedWallets::open_default()?.load(&name)?;
+            let url = saved.esplora_url.unwrap_or_else(|| saved.spec.net.default_esplora().to_string());
+            let w = AppWallet::load_or_create(saved.spec.clone(), &url)?;
+            log(format!("Opened \"{name}\" without a Jade. Connect the Jade to verify addresses and sign."));
+            let _ = tx.send(Event::Opened { spec: saved.spec, esplora_url: url });
+            let _ = tx.send(wallet_snapshot(&w, st.address_count));
+            st.wallet = Some(w);
+            handle(Command::Sync, st, tx);
+        }
+        Command::RemoveSaved { name } => {
+            SavedWallets::open_default()?.remove(&name)?;
+            log(format!("Removed \"{name}\" from the saved wallets."));
+        }
+        Command::ExportBackup { path } => {
+            let mut wallet = open_wallet(st, String::new())?;
+            // Keep the user's name for the wallet, if it has one.
+            let (saved, _) = SavedWallets::open_default()?.list()?;
+            wallet.name = saved
+                .into_iter()
+                .find(|s| s.spec == wallet.spec)
+                .map(|s| s.name)
+                .unwrap_or_else(|| wallet.spec.default_name());
+            let path = export_backup(&path, &wallet)?;
+            log(format!("Descriptor backup written and checked: {}", path.display()));
+            let _ = tx.send(Event::BackupWritten(path.display().to_string()));
+        }
+        Command::ImportBackup { input, net } => {
+            let wallet = import_backup(&input, net)?;
+            SavedWallets::open_default()?.save(&wallet)?;
+            log(format!("Restored \"{}\" on {}. First address: {}", wallet.name, wallet.spec.net.display(), wallet.spec.first_address()?));
+            let _ = tx.send(Event::Imported);
+        }
+        _ => {}
+    }
+    send_saved(tx)
 }
 
 fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
@@ -217,40 +358,46 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
             st.pending_tx = None;
             log("Discarded the signed transaction. It was not broadcast.".into());
         }
-        Command::Connect { device, net, esplora_url, kind, account } => {
+        cmd @ (Command::ListSaved
+        | Command::OpenSaved { .. }
+        | Command::SaveWallet { .. }
+        | Command::RemoveSaved { .. }
+        | Command::ExportBackup { .. }
+        | Command::ImportBackup { .. }) => {
+            if let Err(e) = handle_saved(cmd, st, tx) {
+                let _ = tx.send(Event::Error(format!("{e:#}")));
+            }
+        }
+        Command::Connect { device, net, esplora_url, kind, account, timelock } => {
             let _ = tx.send(Event::Busy(true));
-            let result = (|| -> anyhow::Result<(String, String, String, jade::JadeDeviceInfo, AppWallet)> {
-                log(format!("Opening {device} on {} …", net.display()));
-                let mut client = jade::JadeClient::connect(&device)?;
-                log(format!("Jade: {}", serde_json::to_string_pretty(&client.version_info).unwrap_or_default()));
-                if client.jade_state() != "READY" {
-                    log("Unlock your Jade: enter the PIN on the device when prompted …".into());
-                }
-                if !net.is_mainnet() {
-                    log(format!("Note: {} is presented to the Jade as \"testnet\" (same keys and addresses). The Jade must allow test networks.", net.display()));
-                }
-                client.auth_user(net.jade_name())?;
-                log(format!("Jade unlocked (state: {}).", client.jade_state()));
-                let master_xpub = client.get_xpub(net.jade_name(), &[])?;
-                let fingerprint = fingerprint_of_master_xpub(&master_xpub)?;
-                let account_xpub = client.get_xpub(net.jade_name(), &account_path(net, kind, account))?;
-                let app_wallet = AppWallet::load_or_create(net, &fingerprint, &account_xpub, &esplora_url, kind, account)?;
-                let device_info = client.device_info();
-                st.jade = Some(client);
-                Ok((st.jade.as_ref().unwrap().jade_state(), fingerprint, account_xpub, device_info, app_wallet))
-            })();
             let mut auto_sync = false;
-            match result {
-                Ok((state, fingerprint, account_xpub, info, app_wallet)) => {
-                    st.net = net;
-                    st.kind = kind;
-                    st.account = account;
-                    st.fingerprint = fingerprint.clone();
-                    let snap = wallet_snapshot(&app_wallet, st.address_count);
-                    st.wallet = Some(app_wallet);
-                    let _ = tx.send(Event::Connected { state, info, fingerprint, account_xpub });
-                    let _ = tx.send(snap);
+            let result = match st.wallet.as_ref().map(|w| w.spec.clone()) {
+                Some(open) => unlock_jade(&device, open.net, open.kind, open.account, open.timelock, Some(&open), &log)
+                    .map(|(client, _)| client),
+                None => unlock_jade(&device, net, kind, account, timelock, None, &log).and_then(|(client, spec)| {
+                    let w = AppWallet::load_or_create(spec.clone(), &esplora_url)?;
+                    if spec.timelock.is_some() {
+                        // The seed alone cannot find these coins again, so
+                        // never leave the lock unrecorded.
+                        let saved = SavedWallets::open_default()?;
+                        if !saved.list()?.0.iter().any(|s| s.spec == spec) {
+                            let name = spec.default_name();
+                            saved.save(&SavedWallet { name: name.clone(), spec: spec.clone(), esplora_url: Some(esplora_url.clone()) })?;
+                            log(format!("Timelocked wallet saved as \"{name}\". Back up its descriptor too: the recovery phrase alone is not enough to find its coins."));
+                        }
+                        send_saved(tx)?;
+                    }
+                    let _ = tx.send(Event::Opened { spec, esplora_url: esplora_url.clone() });
+                    let _ = tx.send(wallet_snapshot(&w, st.address_count));
+                    st.wallet = Some(w);
                     auto_sync = true;
+                    Ok(client)
+                }),
+            };
+            match result {
+                Ok(client) => {
+                    let _ = tx.send(Event::Connected { state: client.jade_state(), info: client.device_info() });
+                    st.jade = Some(client);
                 }
                 Err(e) => {
                     let _ = tx.send(Event::Error(format!("{e:#}")));
@@ -288,7 +435,7 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                 });
                 st.sync_done = Some(done_rx);
             } else {
-                let _ = tx.send(Event::Error("Connect the Jade first.".into()));
+                let _ = tx.send(Event::Error("Open a wallet first.".into()));
             }
         }
         Command::AbortSync => {
@@ -324,7 +471,7 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                 }
             },
             None => {
-                let _ = tx.send(Event::Error("Connect the Jade first.".into()));
+                let _ = tx.send(Event::Error("Open a wallet first.".into()));
             }
         },
         Command::MoreAddresses => {
@@ -335,18 +482,29 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                     let _ = tx.send(snap);
                 }
                 None => {
-                    let _ = tx.send(Event::Error("Connect the Jade first.".into()));
+                    let _ = tx.send(Event::Error("Open a wallet first.".into()));
                 }
             }
         }
         Command::VerifyAddress { index } => {
             let _ = tx.send(Event::Busy(true));
             let outcome = (|| -> anyhow::Result<String> {
-                let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Connect the Jade first."))?;
+                let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
                 let j = st.jade.as_mut().ok_or_else(|| anyhow::anyhow!("Jade not connected."))?;
-                let mut path = account_path(st.net, w.kind, w.account);
-                path.extend([0, index]);
-                Ok(j.get_receive_address(st.net.jade_name(), w.kind.jade_variant(), &path)?)
+                let network = w.spec.net.jade_name();
+                let theirs = match w.spec.jade_registration() {
+                    Some(reg) => j.get_descriptor_address(network, &reg.name, index)?,
+                    None => {
+                        let mut path = w.spec.path();
+                        path.extend([0, index]);
+                        j.get_receive_address(network, w.spec.kind.jade_variant(), &path)?
+                    }
+                };
+                let ours = w.peek_address(index);
+                if theirs != ours {
+                    anyhow::bail!("address mismatch, do not use it: the Jade shows {theirs}, this app has {ours}");
+                }
+                Ok(theirs)
             })();
             match outcome {
                 Ok(addr) => log(format!("Jade confirmed address: {addr}")),
@@ -359,26 +517,31 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
         Command::BuildAndSign { recipients, fee_sat_vb } => {
             let _ = tx.send(Event::Busy(true));
             let outcome = (|| -> anyhow::Result<(String, String, String, bdk_wallet::bitcoin::Transaction)> {
-                let w = st.wallet.as_mut().ok_or_else(|| anyhow::anyhow!("Connect the Jade first."))?;
+                let w = st.wallet.as_mut().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
                 let j = st.jade.as_mut().ok_or_else(|| anyhow::anyhow!("Jade not connected."))?;
                 let psbt = w.build_psbt(&recipients, fee_sat_vb)?;
                 // Show exactly what the Jade is about to sign, so a bad
                 // Esplora server or a typo is visible before signing.
-                let network = w.net.bdk_network();
+                let network = w.spec.net.bdk_network();
                 let mut details = String::new();
                 for (i, out) in psbt.unsigned_tx.output.iter().enumerate() {
                     let addr = bdk_wallet::bitcoin::Address::from_script(&out.script_pubkey, network)
                         .map(|a| a.to_string())
                         .unwrap_or_else(|_| "<unknown script>".to_string());
-                    details.push_str(&format!("Output {i}: {} sat to {addr}\n", out.value.to_sat()));
+                    details.push_str(&format!("Output {i}: {} sat to {addr}{}\n", out.value.to_sat(), if w.wallet.is_mine(out.script_pubkey.clone()) { " (this wallet)" } else { "" }));
                 }
                 match psbt.fee_amount() {
                     Some(fee) => details.push_str(&format!("Fee: {} sat", fee.to_sat())),
                     None => details.push_str("Fee: unknown"),
                 }
+                if let Some(lock) = w.spec.timelock.filter(|l| l.is_relative()) {
+                    if psbt.unsigned_tx.output.iter().any(|o| w.wallet.is_mine(o.script_pubkey.clone())) {
+                        details.push_str(&format!("\nOutputs to this wallet are locked again: {}", lock.describe()));
+                    }
+                }
                 log(format!("Transaction to sign:\n{details}"));
                 log(format!("PSBT created ({} input(s)). Confirm on the Jade …", psbt.inputs.len()));
-                let signed_bytes = j.sign_psbt(st.net.jade_name(), &psbt.serialize())?;
+                let signed_bytes = j.sign_psbt(w.spec.net.jade_name(), &psbt.serialize())?;
                 let signed_psbt = bdk_wallet::bitcoin::Psbt::deserialize(&signed_bytes)
                     .map_err(|e| anyhow::anyhow!("Jade returned an invalid PSBT: {e}"))?;
                 let final_tx = w.finalize(signed_psbt)?;
@@ -399,7 +562,7 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
         Command::Broadcast => {
             let _ = tx.send(Event::Busy(true));
             let outcome = (|| -> anyhow::Result<String> {
-                let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Connect the Jade first."))?;
+                let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
                 let txv = st.pending_tx.as_ref().ok_or_else(|| anyhow::anyhow!("No signed transaction to broadcast."))?;
                 w.broadcast(txv)
             })();
@@ -440,11 +603,7 @@ fn spawn_worker() -> (Sender<Command>, Receiver<Event>, std::thread::JoinHandle<
         let mut st = WorkerState {
             jade: None,
             wallet: None,
-            net: Net::Mainnet,
-            kind: AddrKind::NativeSegwit,
-            account: 0,
             address_count: 10,
-            fingerprint: String::new(),
             pending_tx: None,
             sync_done: None,
             sync_cancel: None,
@@ -625,7 +784,65 @@ enum Tab {
     Overview,
     Receive,
     Send,
+    Coins,
     Transactions,
+}
+
+/// Timelock choices in the left panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    None,
+    AbsoluteHeight,
+    AbsoluteTime,
+    RelativeBlocks,
+    RelativeTime,
+}
+
+impl LockMode {
+    fn is_absolute(self) -> bool {
+        matches!(self, LockMode::AbsoluteHeight | LockMode::AbsoluteTime)
+    }
+
+    fn is_relative(self) -> bool {
+        matches!(self, LockMode::RelativeBlocks | LockMode::RelativeTime)
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            LockMode::None => "",
+            LockMode::AbsoluteHeight => "Block height, e.g. 1000000",
+            LockMode::AbsoluteTime => "Epoch, or 2027-12-31 12:00",
+            LockMode::RelativeBlocks => "Blocks, 1 to 65535",
+            LockMode::RelativeTime => "Seconds, or 90d, 12h",
+        }
+    }
+
+    fn parse(self, text: &str) -> anyhow::Result<Option<Timelock>> {
+        let number = || text.trim().parse::<u32>().map_err(|_| anyhow::anyhow!("enter a whole number"));
+        Ok(Some(match self {
+            LockMode::None => return Ok(None),
+            LockMode::AbsoluteHeight => Timelock::absolute_height(number()?)?,
+            LockMode::AbsoluteTime => Timelock::absolute_time(parse_time(text)?)?,
+            LockMode::RelativeBlocks => Timelock::relative_blocks(number()?)?,
+            LockMode::RelativeTime => Timelock::relative_seconds(parse_duration(text)?)?,
+        }))
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Estimated release as a date and the time left.
+fn release_text(estimate: u64, now: u64) -> String {
+    if estimate <= now {
+        "any time now, sync to check".to_string()
+    } else {
+        format!("~{} (in about {})", format_unix_time(estimate), format_duration(estimate - now))
+    }
 }
 
 struct App {
@@ -647,12 +864,23 @@ struct App {
     busy: bool,
     syncing: bool,
     force_quit_armed_until: f64,
+    /// A Jade is attached to the open wallet.
     connected: bool,
-    connected_net: Option<Net>,
+    /// The open wallet. Without a Jade it is watch-only.
+    wallet: Option<WalletSpec>,
+    lock_mode: LockMode,
+    lock_text: String,
+    saved: Vec<SavedWallet>,
+    save_name: String,
+    /// Saved wallet whose remove button was clicked once, and until when a
+    /// second click removes it.
+    remove_armed: (String, f64),
+    import_text: String,
+    backup_path: String,
+    backup_written: String,
+    coins: Vec<Coin>,
     jade_state: String,
     jade_info: jade::JadeDeviceInfo,
-    fingerprint: String,
-    account_xpub: String,
     balance_sat: u64,
     displayed_balance: f32,
     address: String,
@@ -676,7 +904,7 @@ impl App {
         let ports = jade::available_ports();
         let selected_port = ports.first().cloned().unwrap_or_default();
         // Demo mode (for screenshots/UI preview without hardware):
-        //   jade-wallet --demo [--tab=overview|receive|send|transactions]
+        //   jade-wallet --demo [--tab=overview|receive|send|coins|transactions]
         let args: Vec<String> = std::env::args().collect();
         let demo = args.iter().any(|a| a == "--demo");
         let demo_tab = args
@@ -685,6 +913,7 @@ impl App {
             .map(|t| match t {
                 "receive" => Tab::Receive,
                 "send" => Tab::Send,
+                "coins" => Tab::Coins,
                 "transactions" => Tab::Transactions,
                 _ => Tab::Overview,
             })
@@ -714,11 +943,18 @@ impl App {
             syncing: false,
             force_quit_armed_until: 0.0,
             connected: false,
-            connected_net: None,
+            wallet: None,
+            lock_mode: LockMode::None,
+            lock_text: String::new(),
+            saved: Vec::new(),
+            save_name: String::new(),
+            remove_armed: (String::new(), 0.0),
+            import_text: String::new(),
+            backup_path: String::new(),
+            backup_written: String::new(),
+            coins: Vec::new(),
             jade_state: String::new(),
             jade_info: jade::JadeDeviceInfo::default(),
-            fingerprint: String::new(),
-            account_xpub: String::new(),
             balance_sat: 0,
             displayed_balance: 0.0,
             address: String::new(),
@@ -733,15 +969,16 @@ impl App {
             signed_hex: String::new(),
             signed_details: String::new(),
             demo,
-            log: vec!["Ready. Connect a Jade over USB, or an emulated Jade over TCP.".to_string()],
+            log: vec!["Ready. Open a saved wallet, or connect a Jade over USB or an emulated Jade over TCP.".to_string()],
         };
-        if demo {
+        if !demo {
+            app.send_cmd(Command::ListSaved);
+        } else {
             app.ports = vec!["/dev/ttyACM0".to_string()];
             app.selected_port = "/dev/ttyACM0".to_string();
             app.net = Net::Signet;
             app.tab = demo_tab;
             app.connected = true;
-            app.connected_net = Some(Net::Signet);
             app.jade_state = "READY".to_string();
             app.jade_info = jade::JadeDeviceInfo {
                 firmware: Some("1.0.32".to_string()),
@@ -752,9 +989,39 @@ impl App {
                 battery_mv: Some(3950),
                 charging: Some(false),
             };
-            app.fingerprint = "73c5da0a".to_string();
-            app.account_xpub =
-                "tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuT52MhJ".to_string();
+            let spec = WalletSpec {
+                net: Net::Signet,
+                fingerprint: "73c5da0a".to_string(),
+                xpub: "tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuT52MhJ".to_string(),
+                kind: AddrKind::NativeSegwit,
+                account: 0,
+                timelock: Some(Timelock::RelativeBlocks(1008)),
+            };
+            app.saved = [("Daily", None), ("Weekly vault", spec.timelock), ("Until 2030", Some(Timelock::AbsoluteTime(1_893_456_000)))]
+                .map(|(name, timelock)| SavedWallet {
+                    name: name.to_string(),
+                    spec: WalletSpec { timelock, ..spec.clone() },
+                    esplora_url: None,
+                })
+                .to_vec();
+            app.wallet_opened(spec, None);
+            let demo_now = unix_now();
+            app.coins = [(50_000u64, 1_100u32, None), (42_000, 1_010, None), (21_456, 420, Some(588u64)), (10_000, 0, None)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (sat, confirmations, left))| Coin {
+                    outpoint: format!("{}:{i}", format!("{:x}", i + 10).repeat(64)).parse().expect("valid demo outpoint"),
+                    address: format!("tb1qdemoaddress{i:030}"),
+                    sat,
+                    height: (confirmations > 0).then(|| 336_300 - confirmations),
+                    confirmations,
+                    status: match left {
+                        Some(n) => CoinStatus::Locked { reason: format!("needs {n} more blocks"), estimate: demo_now + n * 600 },
+                        None if confirmations == 0 => CoinStatus::AwaitingConfirmation,
+                        None => CoinStatus::Spendable,
+                    },
+                })
+                .collect();
             app.balance_sat = 123_456;
             app.displayed_balance = 123_456.0;
             app.address = "tb1qmxrw6qdh5g3ztfcwm0et5l8mvws4eva2xyz9".to_string();
@@ -763,7 +1030,7 @@ impl App {
             app.outputs = vec![
                 (
                     "tb1qrecipient0000000000000000000000abc123".to_string(),
-                    "0.00080000".to_string(),
+                    "0.00050000".to_string(),
                 ),
                 (
                     "tb1qsecond0000000000000000000000000000def456".to_string(),
@@ -783,6 +1050,55 @@ impl App {
             ];
         }
         app
+    }
+
+    /// Show `spec` as the open wallet and copy its settings to the form.
+    fn wallet_opened(&mut self, spec: WalletSpec, esplora_url: Option<String>) {
+        self.net = spec.net;
+        self.addr_kind = spec.kind;
+        self.subaccount = spec.account;
+        if let Some(url) = esplora_url {
+            self.esplora_urls[spec.net.index()] = url;
+        }
+        self.save_name = self
+            .saved
+            .iter()
+            .find(|s| s.spec == spec)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| spec.default_name());
+        self.backup_path = format!("~/{}-backup.json", self.save_name.replace(' ', "-"));
+        self.backup_written.clear();
+        self.wallet = Some(spec);
+    }
+
+    /// Forget the open wallet and the Jade.
+    fn wallet_closed(&mut self) {
+        self.connected = false;
+        self.wallet = None;
+        self.balance_sat = 0;
+        self.address.clear();
+        self.addresses.clear();
+        self.txs.clear();
+        self.coins.clear();
+        self.signed_txid.clear();
+        self.signed_hex.clear();
+        self.signed_details.clear();
+        self.tab = Tab::Overview;
+    }
+
+    fn spendable_sat(&self) -> u64 {
+        self.coins.iter().filter(|c| c.status.is_spendable()).map(|c| c.sat).sum()
+    }
+
+    /// Earliest estimated release among the locked coins.
+    fn next_release(&self) -> Option<u64> {
+        self.coins
+            .iter()
+            .filter_map(|c| match c.status {
+                CoinStatus::Locked { estimate, .. } => Some(estimate),
+                _ => None,
+            })
+            .min()
     }
 
     fn send_cmd(&self, cmd: Command) {
@@ -899,15 +1215,17 @@ impl App {
                 Event::Log(s) => self.log.push(s),
                 Event::Busy(b) => self.busy = b,
                 Event::SyncState(s) => self.syncing = s,
-                Event::Connected { state, info, fingerprint, account_xpub } => {
+                Event::Connected { state, info } => {
                     self.connected = true;
-                    self.connected_net = Some(self.net);
                     self.jade_state = state;
                     self.jade_info = info;
-                    self.fingerprint = fingerprint;
-                    self.account_xpub = account_xpub;
                 }
-                Event::Wallet { balance_sat, address, address_index, addresses, txs } => {
+                Event::Opened { spec, esplora_url } => self.wallet_opened(spec, Some(esplora_url)),
+                Event::Saved(saved) => self.saved = saved,
+                Event::BackupWritten(path) => self.backup_written = path,
+                Event::Imported => self.import_text.clear(),
+                Event::Wallet { balance_sat, coins, address, address_index, addresses, txs } => {
+                    self.coins = coins;
                     self.balance_sat = balance_sat;
                     self.address = address;
                     self.address_index = address_index;
@@ -963,7 +1281,10 @@ impl App {
                 ui.horizontal(|ui| {
                     animated_logo(ui);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Jade Wallet").size(20.0).strong().color(WHITE));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Jade Wallet").size(20.0).strong().color(WHITE));
+                            ui.label(RichText::new(VERSION).size(12.0).strong().color(JADE));
+                        });
                         ui.label(RichText::new("A simple Bitcoin wallet based on BDK and Jade").size(11.5).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1005,7 +1326,9 @@ impl App {
                             pill(ui, "Working…", AMBER);
                         }
                         let (text, color) = if self.connected {
-                            (format!("Connected · {}", self.connected_net.map(|n| n.display()).unwrap_or("")), JADE)
+                            (format!("Connected · {}", self.net.display()), JADE)
+                        } else if self.wallet.is_some() {
+                            (format!("Watch-only · {}", self.net.display()), AMBER)
                         } else {
                             ("Disconnected".to_string(), RED)
                         };
@@ -1029,7 +1352,11 @@ impl App {
             .exact_width(302.0)
             .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::same(14.0)))
             .show(ctx, |ui| {
+                let lock = self.chosen_timelock();
+                self.connect_bar(ui, &lock);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.saved_card(ui);
+                let editable = self.wallet.is_none() && !self.busy;
                 card(ui, "CONNECTION", |ui| {
                     self.link_picker(ui);
 
@@ -1037,7 +1364,7 @@ impl App {
                     ui.label(RichText::new("Network").color(MUTED).size(12.0));
                     ui.horizontal_wrapped(|ui| {
                         for net in Net::ALL {
-                            if choice_pill(ui, !self.connected && !self.busy, self.net == net, net.display()) {
+                            if choice_pill(ui, editable, self.net == net, net.display()) {
                                 self.net = net;
                             }
                         }
@@ -1046,42 +1373,58 @@ impl App {
                         ui.label(RichText::new("Jade sees test networks as “testnet”. It must allow test networks.").color(MUTED).size(11.5));
                     }
 
-                    ui.add_space(8.0);
+                });
+
+                self.timelock_card(ui, editable, &lock);
+
+                card(ui, "ACCOUNT", |ui| {
                     ui.label(RichText::new("Address type").color(MUTED).size(12.0));
-                    ui.add_enabled_ui(!self.connected && !self.busy, |ui| {
+                    let timelocked = match &self.wallet {
+                        Some(w) => w.timelock.is_some(),
+                        None => self.lock_mode != LockMode::None,
+                    };
+                    ui.add_enabled_ui(editable && !timelocked, |ui| {
                         egui::ComboBox::from_id_salt("addr_kind")
                             .width(ui.available_width())
-                            .selected_text(self.addr_kind.display())
+                            .selected_text(if timelocked { "Timelocked SegWit (P2WSH)" } else { self.addr_kind.display() })
                             .show_ui(ui, |ui| {
                                 for kind in AddrKind::ALL {
                                     ui.selectable_value(&mut self.addr_kind, kind, kind.display());
                                 }
                             });
                     });
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Subaccount (account')").color(MUTED).size(12.0));
-                        ui.add_enabled_ui(!self.connected && !self.busy, |ui| {
+                        ui.add_enabled_ui(editable, |ui| {
                             ui.add(egui::DragValue::new(&mut self.subaccount).range(0..=100).speed(1));
                         });
                     });
                     ui.label(
-                        RichText::new(format!(
-                            "Path {} · Jade variant {}",
-                            account_path_string(self.net, self.addr_kind, self.subaccount),
-                            self.addr_kind.jade_variant()
-                        ))
+                        RichText::new(match &lock {
+                            Ok(None) => format!(
+                                "Path {} · Jade variant {}",
+                                wallet_path_string(self.net, self.addr_kind, self.subaccount, None),
+                                self.addr_kind.jade_variant()
+                            ),
+                            // Every timelock uses the same path.
+                            _ => format!(
+                                "Path {}",
+                                wallet_path_string(self.net, self.addr_kind, self.subaccount, Some(Timelock::RelativeBlocks(1)))
+                            ),
+                        })
                         .color(MUTED)
                         .size(11.5),
                     );
-                    if self.addr_kind == AddrKind::Taproot {
+                    if self.addr_kind == AddrKind::Taproot && !timelocked {
                         ui.label(RichText::new("Taproot signing needs recent Jade firmware.").color(AMBER).size(11.5));
                     }
+                });
 
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Esplora server").color(MUTED).size(12.0));
+                card(ui, "ESPLORA SERVER", |ui| {
                     let idx = self.net.index();
                     let check_cmd_tx = self.cmd_tx.clone();
-                    ui.add_enabled_ui(!self.connected, |ui| {
+                    ui.add_enabled_ui(self.wallet.is_none(), |ui| {
                         ui.horizontal(|ui| {
                             let field_width = (ui.available_width() - 92.0).max(80.0);
                             ui.add(egui::TextEdit::singleline(&mut self.esplora_urls[idx]).desired_width(field_width));
@@ -1093,32 +1436,8 @@ impl App {
                             }
                         });
                     });
-                    if ui.small_button(format!("{} Reset to default server", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                    if ui.add_enabled(self.wallet.is_none(), egui::Button::new(format!("{} Reset to default server", icon::ARROW_COUNTER_CLOCKWISE)).small()).clicked() {
                         self.esplora_urls[idx] = self.net.default_esplora().to_string();
-                    }
-
-                    ui.add_space(10.0);
-                    if !self.connected {
-                        let device = self.device();
-                        let can = !self.busy && device.is_some();
-                        if ui.add_enabled(can, primary_button(&format!("{} Connect & unlock Jade", icon::PLUG))).clicked() {
-                            if let Some(device) = device {
-                                self.send_cmd(Command::Connect {
-                                    device,
-                                    net: self.net,
-                                    esplora_url: self.esplora_url().to_string(),
-                                    kind: self.addr_kind,
-                                    account: self.subaccount,
-                                });
-                            }
-                        }
-                    } else if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{} Disconnect", icon::SIGN_OUT)).color(RED))).clicked() {
-                        let _ = self.send_cmd(Command::Disconnect);
-                        self.connected = false;
-                        self.connected_net = None;
-                        self.signed_txid.clear();
-                        self.signed_hex.clear();
-                        self.signed_details.clear();
                     }
                 });
 
@@ -1129,10 +1448,10 @@ impl App {
                             ui.label(RichText::new(&self.jade_state).strong().color(JADE));
                             ui.end_row();
                             ui.label(RichText::new("Fingerprint").color(MUTED));
-                            ui.monospace(&self.fingerprint);
+                            ui.monospace(self.wallet.as_ref().map_or("", |w| w.fingerprint.as_str()));
                             ui.end_row();
                             ui.label(RichText::new("Network").color(MUTED));
-                            ui.label(self.connected_net.map(|n| n.display()).unwrap_or(""));
+                            ui.label(self.net.display());
                             ui.end_row();
                             ui.label(RichText::new("Firmware").color(MUTED));
                             match &self.jade_info.firmware {
@@ -1210,13 +1529,16 @@ impl App {
                         });
                         ui.add_space(6.0);
                         ui.label(RichText::new("Account xpub").color(MUTED).size(12.0));
-                        ui.monospace(RichText::new(&self.account_xpub).size(10.5));
+                        let xpub = self.wallet.as_ref().map_or("", |w| w.xpub.as_str());
+                        ui.monospace(RichText::new(xpub).size(10.5));
                         ui.label(RichText::new("Compare the fingerprint with your Jade and backup before trusting addresses from this app.").color(AMBER).size(11.5));
                         if ui.small_button(format!("{} Copy xpub", icon::COPY)).clicked() {
-                            ui.ctx().copy_text(self.account_xpub.clone());
+                            ui.ctx().copy_text(xpub.to_string());
                         }
                     });
+                }
 
+                if let Some(spec) = self.wallet.clone() {
                     card(ui, "WALLET", |ui| {
                         // Animated balance counter.
                         self.displayed_balance = ui.ctx().animate_value_with_time(
@@ -1227,6 +1549,22 @@ impl App {
                         let shown = self.displayed_balance.round().max(0.0) as u64;
                         ui.label(RichText::new(format_btc(shown)).size(28.0).strong().color(WHITE));
                         ui.label(RichText::new(format!("BTC  ·  {} sat", self.balance_sat)).color(MUTED).size(12.0));
+                        ui.label(RichText::new(spec.type_label()).color(MUTED).size(12.0));
+                        if let Some(lock) = spec.timelock {
+                            ui.label(RichText::new(format!("{} {}", icon::LOCK_KEY, lock.describe())).color(AMBER).size(12.0));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Name").color(MUTED).size(12.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.save_name).desired_width(f32::INFINITY));
+                        let is_saved = self.saved.iter().any(|s| s.spec == spec && s.name == self.save_name.trim());
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!self.busy && !is_saved && !self.demo, egui::Button::new(format!("{} Save wallet", icon::FLOPPY_DISK))).clicked() {
+                                self.send_cmd(Command::SaveWallet { name: self.save_name.clone() });
+                            }
+                            if is_saved {
+                                pill(ui, "saved", JADE);
+                            }
+                        });
                         ui.add_space(8.0);
                         if self.syncing {
                             if ui.add(egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
@@ -1238,6 +1576,7 @@ impl App {
                     });
                 } else {
                     card(ui, "GET STARTED", |ui| {
+                        ui.label("Open a saved wallet above, or:");
                         ui.label("1. Plug in the Jade, or start an emulator.");
                         ui.label("2. Pick its port or address, and a network.");
                         ui.label("3. Connect, then enter the PIN on the Jade.");
@@ -1254,11 +1593,12 @@ impl App {
         ui.horizontal(|ui| {
             // Each tab takes an equal share of the full window width.
             let total = ui.available_width();
-            let tab_width = ((total - 3.0 * ui.spacing().item_spacing.x) / 4.0).max(118.0);
+            let tab_width = ((total - 4.0 * ui.spacing().item_spacing.x) / 5.0).max(96.0);
             for (tab, label) in [
                 (Tab::Overview, format!("{} Overview", icon::HOUSE)),
                 (Tab::Receive, format!("{} Receive", icon::ARROW_DOWN)),
                 (Tab::Send, format!("{} Send", icon::PAPER_PLANE_TILT)),
+                (Tab::Coins, format!("{} Coins", icon::COINS)),
                 (Tab::Transactions, format!("{} Transactions", icon::LIST_BULLETS)),
             ] {
                 let selected = self.tab == tab;
@@ -1266,7 +1606,7 @@ impl App {
                     .fill(if selected { JADE } else { Color32::TRANSPARENT })
                     .rounding(Rounding::same(18.0))
                     .min_size(Vec2::new(tab_width, 30.0));
-                if ui.add_enabled(self.connected || tab == Tab::Overview, btn).clicked() {
+                if ui.add_enabled(self.wallet.is_some() || tab == Tab::Overview, btn).clicked() {
                     self.switch_tab(ui.ctx(), tab);
                 }
             }
@@ -1282,42 +1622,53 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new(format!("{} BTC", format_btc(self.balance_sat))).size(32.0).strong().color(WHITE));
-                    ui.label(RichText::new(format!("{} sat · {}", self.balance_sat, self.connected_net.map(|n| n.display()).unwrap_or("not connected"))).color(MUTED));
+                    ui.label(RichText::new(format!("{} sat · {}", self.balance_sat, if self.wallet.is_some() { self.net.display() } else { "no wallet open" })).color(MUTED));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.syncing {
-                        if ui.add_enabled(self.connected, egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
+                        if ui.add_enabled(self.wallet.is_some(), egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
                             let _ = self.send_cmd(Command::AbortSync);
                         }
-                    } else if ui.add_enabled(self.connected && !self.busy, primary_button(&format!("{} Sync", icon::ARROWS_CLOCKWISE))).clicked() {
+                    } else if ui.add_enabled(self.wallet.is_some() && !self.busy, primary_button(&format!("{} Sync", icon::ARROWS_CLOCKWISE))).clicked() {
                         let _ = self.send_cmd(Command::Sync);
                     }
                 });
             });
+            if self.wallet.is_some() {
+                self.spendable_summary(ui);
+            }
         });
         card(ui, "QUICK ACTIONS", |ui| {
             ui.horizontal(|ui| {
-                if ui.add_enabled(self.connected, egui::Button::new(format!("{} Receive", icon::ARROW_DOWN))).clicked() {
+                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Receive", icon::ARROW_DOWN))).clicked() {
                     self.switch_tab(ui.ctx(), Tab::Receive);
                 }
-                if ui.add_enabled(self.connected, egui::Button::new(format!("{} Send", icon::PAPER_PLANE_TILT))).clicked() {
+                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Send", icon::PAPER_PLANE_TILT))).clicked() {
                     self.switch_tab(ui.ctx(), Tab::Send);
                 }
-                if ui.add_enabled(self.connected, egui::Button::new(format!("{} Transactions", icon::LIST_BULLETS))).clicked() {
+                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Coins", icon::COINS))).clicked() {
+                    self.switch_tab(ui.ctx(), Tab::Coins);
+                }
+                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Transactions", icon::LIST_BULLETS))).clicked() {
                     self.switch_tab(ui.ctx(), Tab::Transactions);
                 }
             });
             if !self.connected {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Connect the Jade in the left panel to use the wallet.").color(AMBER));
+                ui.label(RichText::new(if self.wallet.is_some() {
+                    "Watch-only: connect the Jade in the left panel to verify addresses and sign."
+                } else {
+                    "Open a saved wallet or connect the Jade in the left panel."
+                }).color(AMBER));
             }
         });
-        if self.connected {
+        if self.wallet.is_some() {
+            self.backup_card(ui);
             card(ui, "LATEST ACTIVITY", |ui| {
                 if self.txs.is_empty() {
                     ui.label(RichText::new("No transactions yet. Sync the wallet.").color(MUTED));
                 } else {
-                    let net = self.connected_net.unwrap_or(self.net);
+                    let net = self.net;
                     for (txid, net_sat, height, fee, time) in self.txs.iter().take(5) {
                         ui.horizontal(|ui| {
                             ui.monospace(short_txid(txid));
@@ -1346,6 +1697,14 @@ impl App {
 
     fn receive_tab(&mut self, ui: &mut egui::Ui) {
         card(ui, "RECEIVE ADDRESS", |ui| {
+            if let Some(lock) = self.wallet.as_ref().and_then(|w| w.timelock) {
+                ui.label(RichText::new(format!("{} Timelocked wallet: {}. Nobody can spend them earlier.", icon::LOCK_KEY, match lock {
+                    Timelock::AbsoluteHeight(h) => format!("coins sent here are locked until block {h}"),
+                    Timelock::AbsoluteTime(t) => format!("coins sent here are locked until {}", format_unix_time(t as u64)),
+                    _ => lock.describe(),
+                })).color(AMBER));
+                ui.add_space(6.0);
+            }
             if self.address.is_empty() {
                 ui.label(RichText::new("No address yet.").color(MUTED));
             } else {
@@ -1361,8 +1720,7 @@ impl App {
                 }
                 let qr = self.address_qr.clone();
                 let explorer_url = self
-                    .connected_net
-                    .unwrap_or(self.net)
+                    .net
                     .explorer_addr_url(&self.address);
                 ui.horizontal(|ui| {
                     if let Some(tex) = qr {
@@ -1382,9 +1740,9 @@ impl App {
                         ui.label(
                             RichText::new(format!(
                                 "Derivation: {}/0/{} · {}",
-                                account_path_string(self.connected_net.unwrap_or(self.net), self.addr_kind, self.subaccount),
+                                self.wallet.as_ref().map(|w| w.path_string()).unwrap_or_default(),
                                 self.address_index,
-                                self.addr_kind.display()
+                                self.wallet.as_ref().map_or("", |w| w.type_label())
                             ))
                             .color(MUTED)
                             .size(12.0),
@@ -1401,7 +1759,7 @@ impl App {
                 if ui.add_enabled(!self.busy, egui::Button::new(format!("{} New address", icon::PLUS))).clicked() {
                     let _ = self.send_cmd(Command::NewAddress);
                 }
-                if ui.add_enabled(!self.busy, primary_button(&format!("{} Verify on Jade", icon::SHIELD_CHECK))).clicked() {
+                if ui.add_enabled(self.connected && !self.busy, primary_button(&format!("{} Verify on Jade", icon::SHIELD_CHECK))).clicked() {
                     let _ = self.send_cmd(Command::VerifyAddress { index: self.address_index });
                 }
             });
@@ -1413,8 +1771,8 @@ impl App {
                 RichText::new(format!(
                     "{} external addresses from {} · {}",
                     self.addresses.len(),
-                    account_path_string(self.connected_net.unwrap_or(self.net), self.addr_kind, self.subaccount),
-                    self.addr_kind.short_label()
+                    self.wallet.as_ref().map(|w| w.path_string()).unwrap_or_default(),
+                    self.wallet.as_ref().map(|w| w.script_slug()).unwrap_or_default()
                 ))
                 .color(MUTED)
                 .size(12.0),
@@ -1442,13 +1800,12 @@ impl App {
                             addr.clone()
                         };
                         let addr_url = self
-                            .connected_net
-                            .unwrap_or(self.net)
+                            .net
                             .explorer_addr_url(addr);
                         ui.hyperlink_to(RichText::new(short_addr).size(11.0).monospace(), addr_url)
                             .on_hover_text(addr.clone());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add_enabled(!self.busy, egui::Button::new(format!("{} Verify", icon::SHIELD_CHECK))).clicked() {
+                            if ui.add_enabled(self.connected && !self.busy, egui::Button::new(format!("{} Verify", icon::SHIELD_CHECK))).clicked() {
                                 verify = Some(*index);
                             }
                             if ui.small_button(format!("{} Copy", icon::COPY)).clicked() {
@@ -1483,7 +1840,8 @@ impl App {
             .iter()
             .map(|(_, amt)| parse_btc_amount(amt))
             .collect();
-        let total_sat: u64 = parsed.iter().flatten().sum();
+        let total_sat = parsed.iter().flatten().fold(0u64, |sum, sat| sum.saturating_add(*sat));
+        let spendable = self.spendable_sat();
         let fee_ok = self.fee_sat_vb.trim().parse::<f32>().map(|f| f >= 0.1 && f <= 1000.0).unwrap_or(false);
         let outputs_ok = !self.outputs.is_empty()
             && self
@@ -1492,7 +1850,7 @@ impl App {
                 .zip(&parsed)
                 .all(|((addr, _), sat)| !addr.trim().is_empty() && sat.map(|s| s > 0).unwrap_or(false))
             && total_sat > 0
-            && total_sat <= self.balance_sat;
+            && total_sat <= spendable;
         let any_output_touched = self
             .outputs
             .iter()
@@ -1517,7 +1875,7 @@ impl App {
                     );
                     if ui
                         .small_button("Max")
-                        .on_hover_text("Set this output to 95% of the remaining balance")
+                        .on_hover_text("Set this output to 95% of the remaining spendable balance")
                         .clicked()
                     {
                         max_idx = Some(i);
@@ -1546,7 +1904,7 @@ impl App {
                         .filter(|(j, _)| *j != i)
                         .filter_map(|(_, s)| *s)
                         .sum();
-                    let remaining = self.balance_sat.saturating_sub(others);
+                    let remaining = spendable.saturating_sub(others);
                     // Leave room for fees: worker/BDK will reject if too much, so use 95% as a hint.
                     self.outputs[i].1 = format_btc(remaining.saturating_mul(95) / 100);
                 }
@@ -1568,10 +1926,14 @@ impl App {
             });
             ui.add_space(4.0);
             if total_sat > 0 {
-                ui.label(RichText::new(format!("= {total_sat} sat total · balance {} sat", self.balance_sat)).color(MUTED).size(12.0));
+                ui.label(RichText::new(format!("= {total_sat} sat total")).color(MUTED).size(12.0));
+            }
+            self.spendable_summary(ui);
+            if self.wallet.as_ref().and_then(|w| w.timelock).is_some_and(|l| l.is_relative()) {
+                ui.label(RichText::new("Change goes back to this wallet, where its lock starts again.").color(AMBER).size(12.0));
             }
             if any_output_touched && !outputs_ok {
-                ui.label(RichText::new("Each output needs an address and an amount above 0, and the total must not exceed the balance.").color(RED).size(12.0));
+                ui.label(RichText::new("Each output needs an address and an amount above 0, and the total must not exceed the spendable balance.").color(RED).size(12.0));
             }
             if !fee_ok && !self.fee_sat_vb.trim().is_empty() {
                 ui.label(RichText::new("Fee must be between 0.1 and 1000 sat/vB.").color(RED).size(12.0));
@@ -1591,7 +1953,9 @@ impl App {
                     }
                 }
             }
-            if self.busy {
+            if !self.connected {
+                ui.label(RichText::new("Watch-only: connect the Jade to sign.").color(AMBER).size(12.0));
+            } else if self.busy && !self.syncing {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Check the Jade screen and confirm…").color(AMBER)); });
             }
         });
@@ -1628,6 +1992,285 @@ impl App {
         }
     }
 
+    /// Spendable and locked totals, with the next release.
+    fn spendable_summary(&self, ui: &mut egui::Ui) {
+        let spendable = self.spendable_sat();
+        let locked: u64 = self.coins.iter().map(|c| c.sat).sum::<u64>() - spendable;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{} Spendable now: {spendable} sat", icon::LOCK_KEY_OPEN)).color(JADE).size(12.0));
+            if locked > 0 {
+                ui.label(RichText::new(format!("{} Locked: {locked} sat", icon::LOCK_KEY)).color(AMBER).size(12.0));
+                if let Some(at) = self.next_release() {
+                    ui.label(RichText::new(format!("next release {}", release_text(at, unix_now()))).color(MUTED).size(12.0));
+                }
+            }
+        });
+    }
+
+    fn coins_tab(&mut self, ui: &mut egui::Ui) {
+        card(ui, "COINS (UTXOS)", |ui| {
+            if self.syncing {
+                if ui.add(egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
+                    self.send_cmd(Command::AbortSync);
+                }
+            } else if ui.add_enabled(!self.busy, egui::Button::new(format!("{} Sync", icon::ARROWS_CLOCKWISE))).clicked() {
+                self.send_cmd(Command::Sync);
+            }
+            ui.add_space(4.0);
+            if let Some(lock) = self.wallet.as_ref().and_then(|w| w.timelock) {
+                ui.label(RichText::new(format!("{} Timelock: {}", icon::LOCK_KEY, lock.describe())).color(AMBER));
+            }
+            self.spendable_summary(ui);
+            ui.separator();
+            if self.coins.is_empty() {
+                ui.label(RichText::new("No coins. Sync the wallet after you receive some.").color(MUTED));
+                return;
+            }
+            let now = unix_now();
+            for coin in &self.coins {
+                let txid = coin.outpoint.txid.to_string();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} BTC", format_btc(coin.sat))).strong().color(WHITE));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.hyperlink_to(format!("{} Explorer", icon::ARROW_UP_RIGHT), self.net.explorer_tx_url(&txid))
+                            .on_hover_text("Open in mempool.space explorer");
+                        if ui.small_button(format!("{} Copy", icon::COPY)).on_hover_text("Copy txid:output").clicked() {
+                            ui.ctx().copy_text(coin.outpoint.to_string());
+                        }
+                        match &coin.status {
+                            CoinStatus::Spendable => pill(ui, "spendable", JADE),
+                            CoinStatus::Locked { .. } => pill(ui, "locked", AMBER),
+                            CoinStatus::AwaitingConfirmation => pill(ui, "lock not started", AMBER),
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{}:{} · {} · {}",
+                        short_txid(&txid),
+                        coin.outpoint.vout,
+                        coin.address,
+                        match coin.height {
+                            Some(h) => format!("block {h}, {} confirmations", coin.confirmations),
+                            None => "unconfirmed".to_string(),
+                        }
+                    ))
+                    .color(MUTED)
+                    .size(11.5),
+                );
+                match &coin.status {
+                    CoinStatus::Spendable => {}
+                    CoinStatus::Locked { reason, estimate } => {
+                        ui.label(RichText::new(format!("{} Release {} · {reason}", icon::CLOCK, release_text(*estimate, now))).color(AMBER).size(12.0));
+                    }
+                    CoinStatus::AwaitingConfirmation => {
+                        ui.label(RichText::new(format!("{} The lock starts when this coin confirms.", icon::CLOCK)).color(AMBER).size(12.0));
+                    }
+                }
+                ui.separator();
+            }
+            ui.label(RichText::new("Release times are estimates (10 minutes per block, as of the last sync). Time locks follow the chain's median time, about 1 hour behind the clock.").color(MUTED).size(11.5));
+        });
+    }
+
+    /// The lock of the open wallet, or the choice in the form.
+    fn chosen_timelock(&self) -> Result<Option<Timelock>, String> {
+        match &self.wallet {
+            Some(w) => Ok(w.timelock),
+            None => self.lock_mode.parse(&self.lock_text).map_err(|e| format!("{e:#}")),
+        }
+    }
+
+    /// Connect, disconnect or close. Stays visible below the scrolling cards.
+    fn connect_bar(&mut self, ui: &mut egui::Ui, lock: &Result<Option<Timelock>, String>) {
+        egui::TopBottomPanel::bottom("connect_bar")
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin { top: 10.0, ..Default::default() }))
+            .show_inside(ui, |ui| {
+                if !self.connected {
+                    let device = self.device();
+                    let can = !self.busy && device.is_some() && lock.is_ok();
+                    if lock.is_err() {
+                        ui.label(RichText::new("Complete the timelock, or turn it off.").color(AMBER).size(11.5));
+                    }
+                    if ui.add_enabled(can, primary_button(&format!("{} Connect & unlock Jade", icon::PLUG))).clicked() {
+                        if let (Some(device), Ok(timelock)) = (device, lock) {
+                            // The Jade only accepts native SegWit scripts with a timelock.
+                            let kind = if timelock.is_some() { AddrKind::NativeSegwit } else { self.addr_kind };
+                            self.send_cmd(Command::Connect {
+                                device,
+                                net: self.net,
+                                esplora_url: self.esplora_url().to_string(),
+                                kind,
+                                account: self.subaccount,
+                                timelock: *timelock,
+                            });
+                        }
+                    }
+                }
+                if self.wallet.is_some() {
+                    let label = if self.connected { "Disconnect" } else { "Close wallet" };
+                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{} {label}", icon::SIGN_OUT)).color(RED))).clicked() {
+                        self.send_cmd(Command::Disconnect);
+                        self.wallet_closed();
+                    }
+                }
+            });
+    }
+
+    /// Timelock choice for a new wallet, or the lock of the open one.
+    fn timelock_card(&mut self, ui: &mut egui::Ui, editable: bool, lock: &Result<Option<Timelock>, String>) {
+        if let Some(w) = &self.wallet {
+            let (text, color) = match w.timelock {
+                Some(lock) => (format!("{} {}", icon::LOCK_KEY, lock.describe()), AMBER),
+                None => ("Off. Confirmed coins can be spent at any time.".to_string(), MUTED),
+            };
+            card(ui, "TIMELOCK", |ui| {
+                ui.label(RichText::new(text).color(color).size(12.0));
+            });
+            return;
+        }
+        card(ui, "TIMELOCK (OPTIONAL)", |ui| {
+            let before = self.lock_mode;
+            ui.horizontal(|ui| {
+                if choice_pill(ui, editable, before == LockMode::None, "Off") {
+                    self.lock_mode = LockMode::None;
+                }
+                if choice_pill(ui, editable, before.is_absolute(), "Absolute") && !before.is_absolute() {
+                    self.lock_mode = LockMode::AbsoluteHeight;
+                }
+                if choice_pill(ui, editable, before.is_relative(), "Relative") && !before.is_relative() {
+                    self.lock_mode = LockMode::RelativeBlocks;
+                }
+            });
+            ui.add_space(4.0);
+            let (about, units) = match self.lock_mode {
+                LockMode::None => {
+                    ui.label(RichText::new("A normal wallet: confirmed coins can be spent at any time.").color(MUTED).size(12.0));
+                    return;
+                }
+                LockMode::AbsoluteHeight | LockMode::AbsoluteTime => (
+                    "All coins open at the same block or date.",
+                    [(LockMode::AbsoluteHeight, "Block height"), (LockMode::AbsoluteTime, "Date or epoch")],
+                ),
+                LockMode::RelativeBlocks | LockMode::RelativeTime => (
+                    "Each coin opens some time after it confirms.",
+                    [(LockMode::RelativeBlocks, "Blocks"), (LockMode::RelativeTime, "Duration")],
+                ),
+            };
+            ui.label(RichText::new(about).color(MUTED).size(12.0));
+            ui.add_space(4.0);
+            ui.add_enabled_ui(editable, |ui| {
+                ui.horizontal(|ui| {
+                    for (mode, label) in units {
+                        ui.radio_value(&mut self.lock_mode, mode, label);
+                    }
+                });
+                if self.lock_mode != before {
+                    self.lock_text.clear();
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.lock_text).hint_text(self.lock_mode.hint()).desired_width(f32::INFINITY));
+            });
+            match lock {
+                Ok(Some(lock)) => {
+                    ui.label(RichText::new(format!("{} Coins: {}.", icon::LOCK_KEY, lock.describe())).color(AMBER).size(12.0));
+                    ui.label(RichText::new("Nobody can undo or shorten the lock of coins sent to this wallet. The Jade asks you to confirm its descriptor.").color(AMBER).size(11.5));
+                }
+                Err(e) if !self.lock_text.trim().is_empty() => {
+                    ui.label(RichText::new(e).color(RED).size(11.5));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn saved_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, "SAVED WALLETS", |ui| {
+            if self.saved.is_empty() {
+                ui.label(RichText::new("None yet. Connect the Jade, then save the wallet.").color(MUTED).size(12.0));
+            }
+            let can_open = self.wallet.is_none() && !self.busy;
+            let time = now(ui.ctx());
+            let mut command = None;
+            for saved in &self.saved {
+                let open = self.wallet.as_ref() == Some(&saved.spec);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let armed = self.remove_armed.0 == saved.name && time < self.remove_armed.1;
+                        let label = if armed { "Remove?" } else { icon::TRASH };
+                        if ui
+                            .add_enabled(!self.busy && !self.demo, egui::Button::new(RichText::new(label).color(RED)).small())
+                            .on_hover_text("Remove from this list. A timelocked wallet cannot be found again without its descriptor: back it up first.")
+                            .clicked()
+                        {
+                            if armed {
+                                command = Some(Command::RemoveSaved { name: saved.name.clone() });
+                            } else {
+                                self.remove_armed = (saved.name.clone(), time + 3.0);
+                                ui.ctx().request_repaint_after(Duration::from_secs(3));
+                            }
+                        }
+                        if open {
+                            pill(ui, "open", JADE);
+                        } else if ui.add_enabled(can_open, egui::Button::new("Open").small()).clicked() {
+                            command = Some(Command::OpenSaved { name: saved.name.clone() });
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&saved.name).strong()).truncate())
+                                .on_hover_text(&saved.name);
+                        });
+                    });
+                });
+                let mut info = format!("{} · {}", saved.spec.net.display(), saved.spec.type_label());
+                if let Some(lock) = saved.spec.timelock {
+                    info.push_str(&format!("\n{} {}", icon::LOCK_KEY, lock.describe()));
+                }
+                ui.label(RichText::new(info).color(MUTED).size(11.5));
+            }
+            ui.collapsing("Restore from a backup", |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.import_text)
+                        .hint_text("Path of a backup file, or a descriptor")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(RichText::new(format!("A bare descriptor is restored on {}.", self.net.display())).color(MUTED).size(11.5));
+                let can = !self.busy && !self.demo && !self.import_text.trim().is_empty();
+                if ui.add_enabled(can, egui::Button::new(format!("{} Restore", icon::DOWNLOAD_SIMPLE))).clicked() {
+                    command = Some(Command::ImportBackup { input: self.import_text.clone(), net: self.net });
+                }
+            });
+            if let Some(cmd) = command {
+                self.send_cmd(cmd);
+            }
+        });
+    }
+
+    fn backup_card(&mut self, ui: &mut egui::Ui) {
+        let Some(spec) = self.wallet.clone() else { return };
+        card(ui, "DESCRIPTOR BACKUP", |ui| {
+            if spec.timelock.is_some() {
+                ui.label(RichText::new("Back this up with your recovery phrase. The phrase alone is not enough: without the descriptor, the coins of a timelocked wallet cannot be found.").color(AMBER));
+            } else {
+                ui.label(RichText::new("Rebuilds this watch-only wallet, here or in other software. It has no private keys, but anyone who has it can see your addresses and balance.").color(MUTED).size(12.0));
+            }
+            let descriptor = spec.descriptor();
+            ui.monospace(RichText::new(&descriptor).size(11.0));
+            ui.horizontal(|ui| {
+                if ui.button(format!("{} Copy descriptor", icon::COPY)).clicked() {
+                    ui.ctx().copy_text(descriptor);
+                }
+                let can = !self.busy && !self.demo && !self.backup_path.trim().is_empty();
+                if ui.add_enabled(can, primary_button(&format!("{} Save backup file", icon::FLOPPY_DISK))).clicked() {
+                    self.send_cmd(Command::ExportBackup { path: self.backup_path.clone() });
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.backup_path).desired_width(f32::INFINITY));
+            });
+            if !self.backup_written.is_empty() {
+                ui.label(RichText::new(format!("{} Backup written to {}. Keep a copy away from this computer.", icon::CHECK, self.backup_written)).color(JADE).size(12.0));
+            }
+        });
+    }
+
     fn transactions_tab(&mut self, ui: &mut egui::Ui) {
         card(ui, "TRANSACTIONS", |ui| {
             if self.syncing {
@@ -1652,7 +2295,7 @@ impl App {
                     });
                 });
                 ui.separator();
-                let net = self.connected_net.unwrap_or(self.net);
+                let net = self.net;
                 for (txid, net_sat, height, fee, time) in &self.txs {
                     ui.horizontal(|ui| {
                         ui.monospace(short_txid(txid));
@@ -1755,6 +2398,7 @@ impl eframe::App for App {
                     Tab::Overview => self.overview_tab(ui),
                     Tab::Receive => self.receive_tab(ui),
                     Tab::Send => self.send_tab(ui),
+                    Tab::Coins => self.coins_tab(ui),
                     Tab::Transactions => self.transactions_tab(ui),
                 });
                 ui.style_mut().visuals.override_text_color = None;
@@ -1773,7 +2417,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 800.0])
             .with_min_inner_size([900.0, 620.0])
-            .with_title("Jade Wallet"),
+            .with_title(format!("Jade Wallet {VERSION}")),
         ..Default::default()
     };
     eframe::run_native(
@@ -1853,5 +2497,74 @@ mod tests {
         let (tx, _rx, handle) = spawn_worker();
         drop(tx);
         join_within(handle, 5);
+    }
+
+    /// Create a timelocked wallet, back it up, restore it from the backup,
+    /// open it without a Jade, then attach the Jade and verify an address.
+    #[test]
+    #[ignore = "needs a running Jade emulator"]
+    fn timelocked_wallet_survives_backup_and_restore() {
+        let home = std::env::temp_dir().join(format!("jadew-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let address = std::env::var("JADE_TCP").unwrap_or_else(|_| jade::DEFAULT_TCP_ADDRESS.into());
+        let device = format!("{}{address}", jade::TCP_PREFIX);
+        let mnemonic = "abandon ".repeat(11) + "about";
+        let params = serde_cbor::Value::Map(
+            [(serde_cbor::Value::Text("mnemonic".into()), serde_cbor::Value::Text(mnemonic))].into(),
+        );
+        jade::JadeClient::connect(&device).unwrap().call("debug_set_mnemonic", Some(params)).unwrap();
+
+        let (tx, rx, handle) = spawn_worker();
+        // Everything up to the wanted event. No Esplora server runs here, so
+        // sync errors are expected.
+        let wait = |want: &dyn Fn(&Event) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(ev) if want(&ev) => return ev,
+                    Ok(Event::Error(e)) | Ok(Event::Log(e)) => seen.push(e),
+                    _ => {}
+                }
+            }
+            panic!("event did not arrive: {seen:#?}");
+        };
+        let connect = |timelock| Command::Connect {
+            device: device.clone(),
+            net: Net::Signet,
+            esplora_url: "http://127.0.0.1:1".into(),
+            kind: AddrKind::NativeSegwit,
+            account: 0,
+            timelock,
+        };
+        let lock = Timelock::RelativeBlocks(144);
+        tx.send(connect(Some(lock))).unwrap();
+        // The lock is recorded without asking.
+        wait(&|e| matches!(e, Event::Saved(s) if s.len() == 1 && s[0].spec.timelock == Some(lock)));
+        let Event::Opened { spec, .. } = wait(&|e| matches!(e, Event::Opened { .. })) else { unreachable!() };
+        wait(&|e| matches!(e, Event::Connected { .. }));
+
+        let backup = home.join("backup.json").display().to_string();
+        tx.send(Command::ExportBackup { path: backup.clone() }).unwrap();
+        wait(&|e| matches!(e, Event::BackupWritten(_)));
+        tx.send(Command::Disconnect).unwrap();
+        let name = spec.default_name();
+        tx.send(Command::RemoveSaved { name: name.clone() }).unwrap();
+        wait(&|e| matches!(e, Event::Saved(s) if s.is_empty()));
+
+        tx.send(Command::ImportBackup { input: backup, net: Net::Mainnet }).unwrap();
+        wait(&|e| matches!(e, Event::Saved(s) if s.len() == 1 && s[0].spec == spec));
+        tx.send(Command::OpenSaved { name }).unwrap();
+        wait(&|e| matches!(e, Event::Opened { spec: s, .. } if *s == spec));
+        // The settings differ, but an open wallet decides.
+        tx.send(connect(None)).unwrap();
+        wait(&|e| matches!(e, Event::Connected { .. }));
+        tx.send(Command::VerifyAddress { index: 3 }).unwrap();
+        wait(&|e| matches!(e, Event::Log(s) if s.starts_with("Jade confirmed address: tb1q")));
+
+        tx.send(Command::Shutdown).unwrap();
+        join_within(handle, 5);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

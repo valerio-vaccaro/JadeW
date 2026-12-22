@@ -30,6 +30,10 @@ public keys.
 7. Broadcast the signed transaction through Esplora when you press
    the broadcast button. Nothing is broadcast before that.
 
+8. Save wallets and open them without the Jade, lock coins with a
+   [timelock](wallet.md#timelocked-wallets), see when each coin can be
+   spent, and [back up the descriptor](wallet.md#descriptor-backup).
+
 ## Quick start
 
 ```sh
@@ -54,7 +58,7 @@ jade-wallet --tcp
 See [Install](install.md) for the system packages you need, and the
 [wallet guide](wallet.md) for networks, address types and security.
 
-Version 0.0.1. Author: Valerio Vaccaro. Source:
+Version 0.1.0 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
 [github.com/valerio-vaccaro/JadeW](https://github.com/valerio-vaccaro/JadeW).
 License: MIT. See [LICENSE](https://github.com/valerio-vaccaro/JadeW/blob/main/LICENSE)
 in the repository.

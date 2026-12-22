@@ -1,6 +1,6 @@
 [package]
 name = "jade-wallet"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 description = "Graphical Bitcoin wallet: BDK sync, Blockstream Jade signing over USB or an emulator on TCP, Esplora broadcast"
 license = "MIT"

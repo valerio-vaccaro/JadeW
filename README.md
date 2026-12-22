@@ -40,6 +40,13 @@ for the Jade protocol.
 7. Broadcast the signed transaction through Esplora when you press the
    broadcast button. Nothing is broadcast before that.
 
+## Download
+
+Binaries for Linux, Windows and macOS are on the
+[releases page](https://github.com/valerio-vaccaro/JadeW/releases). See
+[how to install them](docs/install.md#download-a-binary) and the
+[changelog](CHANGELOG.md).
+
 ## Build and run
 
 You need Rust. On Linux you also need the OpenSSL and libudev development
@@ -104,6 +111,7 @@ cargo run -- --demo --tab=send
 - [Overview](docs/screenshots/overview.png)
 - [Receive](docs/screenshots/receive.png)
 - [Send](docs/screenshots/send.png)
+- [Coins](docs/screenshots/coins.png)
 - [Transactions](docs/screenshots/transactions.png)
 
 For a description of every window area and for installation with
@@ -131,6 +139,24 @@ The Receive tab shows the current address plus the first 10 derived
 external addresses, with revealed or new state, copy, and per-address
 "Verify on Jade". "Derive 10 more addresses" extends the list by 10, up to
 200. Taproot signing needs recent Jade firmware.
+
+## Saved wallets, timelocks and backups
+
+- Save a wallet under a name and open it later without the Jade, as
+  watch-only. Connect the Jade when you want to verify an address or sign.
+- Add an optional timelock to a new wallet: absolute (block height or epoch
+  time) or relative (blocks or time after each coin confirms). The Jade
+  registers the descriptor, which needs firmware 1.0.30 or later.
+- The Coins tab shows which UTXOs can be spent, and the estimated release
+  time of the locked ones.
+- Back up the descriptor to a file, and restore from it. **For a timelocked
+  wallet you need this backup and the recovery phrase**: the phrase does not
+  contain the lock.
+
+A timelock cannot be undone. Read the
+[wallet guide](docs/wallet.md#timelocked-wallets) first.
+
+![Coins tab](https://raw.githubusercontent.com/valerio-vaccaro/JadeW/main/docs/screenshots/coins.png)
 
 ## Security
 
@@ -160,7 +186,7 @@ Still true by design:
 
 The window has a header with a live connection pill, a left panel for the
 connection, network and Jade and wallet cards, and tabs for Overview, Receive,
-Send and Transactions. The log sits at the bottom. Small animations show
+Send, Coins and Transactions. The log sits at the bottom. Small animations show
 the app is alive: a breathing Jade logo, a pulsing status dot, a shimmer
 bar while work runs, tab changes that fade and rise, and a balance counter
 that counts to the new value after a sync.
@@ -177,7 +203,7 @@ that counts to the new value after a sync.
 
 ## Notes and limits
 
-- Single-sig only. No multisig, no Liquid.
+- Single-sig only, with an optional timelock. No multisig, no Liquid.
 - The Jade must already be set up with a wallet. This app does not create
   or restore a seed on the device.
 - Signing needs a Jade firmware with `sign_psbt`. Recent firmware has it.
@@ -192,6 +218,8 @@ that counts to the new value after a sync.
 - `src/main.rs` — egui window and a worker thread that owns the Jade and wallet.
 - `src/jade.rs` — Jade CBOR client over serial or TCP: version, unlock, xpub, address, `sign_psbt`.
 - `src/wallet.rs` — BDK wallet: descriptors, sync, PSBT build, finalize, broadcast.
+- `src/timelock.rs` — timelock rules and release time estimates.
+- `src/saved.rs` — saved wallets and descriptor backups.
 - `tests/emulator.rs` — end-to-end test against a Jade emulator.
 
 ## License

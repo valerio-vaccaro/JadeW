@@ -53,6 +53,18 @@ for the same network.
 **Signing fails for Taproot.** Update the Jade firmware. Older versions
 cannot sign Taproot inputs.
 
+**The Jade does not register the timelocked wallet.** Update the Jade to
+firmware 1.0.30 or later. It stores up to 16 descriptors: remove one on the
+Jade if it is full.
+
+**A coin is still locked after its release time.** Press **Sync**. The time is
+an estimate, and time locks open about one hour after the time you set. If the
+log says that block times could not be read, time-locked coins stay locked
+until a sync succeeds.
+
+**"This Jade cannot sign for the open wallet".** The Jade was unlocked with
+another recovery phrase or passphrase than the one of the open wallet.
+
 ## Report a bug
 
 Open an issue at

@@ -531,6 +531,42 @@ impl JadeClient {
         }
     }
 
+    /// Register a one-key descriptor wallet, which the user confirms on the
+    /// Jade. The Jade answers at once if it already has the same record.
+    /// Needs firmware with miniscript support (1.0.30 or later).
+    pub fn register_descriptor(
+        &mut self,
+        network: &str,
+        name: &str,
+        template: &str,
+        key: &str,
+    ) -> Result<()> {
+        let params = text_map(vec![
+            ("network", Value::Text(network.to_string())),
+            ("descriptor_name", Value::Text(name.to_string())),
+            ("descriptor", Value::Text(template.to_string())),
+            ("datavalues", text_map(vec![("@0", Value::Text(key.to_string()))])),
+        ]);
+        match self.call("register_descriptor", Some(params))? {
+            Value::Bool(true) => Ok(()),
+            other => bail!("unexpected register_descriptor reply: {}", cbor_to_json(&other)),
+        }
+    }
+
+    /// Receive address of a registered descriptor, confirmed on the Jade screen.
+    pub fn get_descriptor_address(&mut self, network: &str, name: &str, index: u32) -> Result<String> {
+        let params = text_map(vec![
+            ("network", Value::Text(network.to_string())),
+            ("descriptor_name", Value::Text(name.to_string())),
+            ("branch", Value::Integer(0)),
+            ("pointer", Value::Integer(index as i128)),
+        ]);
+        match self.call("get_receive_address", Some(params))? {
+            Value::Text(addr) => Ok(addr),
+            other => bail!("unexpected get_receive_address reply: {}", cbor_to_json(&other)),
+        }
+    }
+
     /// Sign a PSBT (raw bytes in, raw signed PSBT bytes out).
     /// Handles replies fragmented via seqnum/seqlen + get_extended_data.
     pub fn sign_psbt(&mut self, network: &str, psbt_bytes: &[u8]) -> Result<Vec<u8>> {

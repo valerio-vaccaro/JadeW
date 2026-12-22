@@ -13,8 +13,9 @@ use bdk_wallet::bitcoin::{
 use bdk_wallet::{KeychainKind, SignOptions, Wallet};
 use jade_wallet::jade::{JadeClient, DEFAULT_TCP_ADDRESS, TCP_PREFIX};
 use jade_wallet::wallet::{
-    account_path, descriptors, fingerprint_of_master_xpub, AddrKind, Net,
+    account_path, descriptors, fingerprint_of_master_xpub, wallet_path, AddrKind, Net, WalletSpec,
 };
+use jade_wallet::timelock::Timelock;
 use serde_cbor::Value;
 use std::str::FromStr;
 
@@ -22,9 +23,10 @@ use std::str::FromStr;
 const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon \
                              abandon abandon abandon abandon abandon about";
 
-#[test]
-#[ignore = "needs a running Jade emulator"]
-fn unlock_verify_address_and_sign_over_tcp() {
+/// The emulator serves one client at a time.
+static EMULATOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn unlocked_jade(net: Net) -> JadeClient {
     let address = std::env::var("JADE_TCP").unwrap_or_else(|_| DEFAULT_TCP_ADDRESS.to_string());
     let mut jade = JadeClient::connect(&format!("{TCP_PREFIX}{address}")).unwrap();
 
@@ -37,9 +39,32 @@ fn unlock_verify_address_and_sign_over_tcp() {
     );
     jade.call("debug_set_mnemonic", Some(params)).unwrap();
 
-    let net = Net::Signet;
     jade.auth_user(net.jade_name()).unwrap();
     assert!(matches!(jade.jade_state().as_str(), "READY" | "TEMP"));
+    jade
+}
+
+/// A made-up transaction that pays 100 000 sat to `script`.
+fn funding_tx(script: ScriptBuf) -> Transaction {
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(Txid::from_str(&"11".repeat(32)).unwrap(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut { value: Amount::from_sat(100_000), script_pubkey: script }],
+    }
+}
+
+#[test]
+#[ignore = "needs a running Jade emulator"]
+fn unlock_verify_address_and_sign_over_tcp() {
+    let _guard = EMULATOR.lock().unwrap_or_else(|e| e.into_inner());
+    let net = Net::Signet;
+    let mut jade = unlocked_jade(net);
 
     let master = jade.get_xpub(net.jade_name(), &[]).unwrap();
     let fingerprint = fingerprint_of_master_xpub(&master).unwrap();
@@ -65,20 +90,7 @@ fn unlock_verify_address_and_sign_over_tcp() {
         assert_eq!(ours.to_string(), theirs);
 
         // Spend a made-up coin on that address, signed by the Jade.
-        let funding = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::new(Txid::from_str(&"11".repeat(32)).unwrap(), 0),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: ours.script_pubkey(),
-            }],
-        };
+        let funding = funding_tx(ours.script_pubkey());
         wallet.apply_unconfirmed_txs([(funding, 1)]);
         let mut builder = wallet.build_tx();
         builder
@@ -91,6 +103,66 @@ fn unlock_verify_address_and_sign_over_tcp() {
             wallet.finalize_psbt(&mut signed, SignOptions::default()).unwrap(),
             "{} signature did not finalize",
             kind.display()
+        );
+    }
+}
+
+/// Every kind of timelock: register, compare the address, sign and finalize.
+#[test]
+#[ignore = "needs a running Jade emulator"]
+fn register_and_sign_timelocked_wallets() {
+    let _guard = EMULATOR.lock().unwrap_or_else(|e| e.into_inner());
+    let net = Net::Signet;
+    let mut jade = unlocked_jade(net);
+    let master = jade.get_xpub(net.jade_name(), &[]).unwrap();
+    let fingerprint = fingerprint_of_master_xpub(&master).unwrap();
+
+    for lock in [
+        Timelock::absolute_height(150).unwrap(),
+        Timelock::absolute_time(1_700_000_000).unwrap(),
+        Timelock::relative_blocks(10).unwrap(),
+        Timelock::relative_seconds(86_400).unwrap(),
+    ] {
+        let kind = AddrKind::NativeSegwit;
+        let xpub = jade
+            .get_xpub(net.jade_name(), &wallet_path(net, kind, 0, Some(lock)))
+            .unwrap();
+        let spec = WalletSpec {
+            net,
+            fingerprint: fingerprint.clone(),
+            xpub,
+            kind,
+            account: 0,
+            timelock: Some(lock),
+        };
+        let reg = spec.jade_registration().unwrap();
+        // The second call must be accepted without a change.
+        for _ in 0..2 {
+            jade.register_descriptor(net.jade_name(), &reg.name, &reg.template, &reg.key)
+                .unwrap();
+        }
+
+        let (external, internal) = spec.descriptors();
+        let mut wallet = Wallet::create(external, internal)
+            .network(Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap();
+        let ours = wallet.reveal_next_address(KeychainKind::External).address;
+        let theirs = jade.get_descriptor_address(net.jade_name(), &reg.name, 0).unwrap();
+        assert_eq!(ours.to_string(), theirs, "{lock:?}");
+
+        wallet.apply_unconfirmed_txs([(funding_tx(ours.script_pubkey()), 1)]);
+        let mut builder = wallet.build_tx();
+        builder
+            .add_recipient(ours.script_pubkey(), Amount::from_sat(40_000))
+            .fee_rate(FeeRate::from_sat_per_vb(2).unwrap());
+        let psbt = builder.finish().unwrap();
+        let signed = jade.sign_psbt(net.jade_name(), &psbt.serialize()).unwrap();
+        let mut signed = Psbt::deserialize(&signed).unwrap();
+        let options = SignOptions { assume_height: Some(u32::MAX), ..Default::default() };
+        assert!(
+            wallet.finalize_psbt(&mut signed, options).unwrap(),
+            "{lock:?} signature did not finalize"
         );
     }
 }

@@ -41,6 +41,72 @@ external addresses, with revealed or new state, copy, and per-address
 "Verify on Jade". "Derive 10 more addresses" extends the list by 10,
 up to 200. Taproot signing needs recent Jade firmware.
 
+## Saved wallets
+
+Give the open wallet a name in the **Wallet** card and press **Save
+wallet**. It then appears under **Saved wallets** in the left panel, where
+**Open** loads it without the Jade: you can sync, see balances and coins,
+and get addresses. To verify an address or sign, press **Connect & unlock
+Jade**. The app checks that this Jade holds the key of the open wallet.
+
+Saved wallets are JSON files in `~/.jade-wallet/saved`. They contain public
+keys only. Removing one from the list deletes that file, not your coins.
+
+## Timelocked wallets
+
+A timelock is optional. The **Timelock** card starts on **Off**, which gives a
+normal wallet. To use one, choose **Absolute** or **Relative** before you
+connect. It applies to every coin the wallet receives.
+
+| Timelock | You enter | Coins can be spent | Script |
+| --- | --- | --- | --- |
+| Absolute, block height | `1000000` | after that block | `after(1000000)` |
+| Absolute, time | epoch seconds, or `2027-12-31 12:00` (UTC) | after that time | `after(1830254400)` |
+| Relative, blocks | `144` (1 to 65535) | that many blocks after each coin confirms | `older(144)` |
+| Relative, time | seconds, or `90d`, `12h`, `1d 12h` (up to 388 days) | that long after each coin confirms | `older(4194473)` for one day |
+
+Things to know first:
+
+- **A lock cannot be undone or shortened**, not even with the recovery
+  phrase. Try a short lock on a test network first.
+- **Back up the descriptor.** The recovery phrase alone is not enough to find
+  the coins, because it does not contain the lock. The app saves timelocked
+  wallets by itself, but keep a backup away from this computer too.
+- With a relative lock, each coin has its own clock, and it starts when the
+  coin confirms. Change from a payment is a new coin, so it is locked again.
+- Relative time counts in steps of 512 seconds. The app rounds up.
+- The wallet is `wsh(and_v(v:pk(key),lock))` with the key at
+  `m/48'/coin'/account'/2'`. The first time you connect, the Jade asks you to
+  confirm this descriptor and stores it under a name such as `jw-1a2b3c4d5e`.
+  This needs Jade firmware 1.0.30 or later. The Jade has room for 16.
+
+### Which coins can be spent
+
+The **Coins** tab lists every UTXO as *spendable*, *locked*, or *lock not
+started* (a relative lock on an unconfirmed coin). Locked coins show what
+they wait for and an estimated release time. Send never picks a locked coin.
+
+Release times are estimates from the last sync, at 10 minutes per block. Time
+locks follow the median time of the last 11 blocks, not the clock, so they
+open about one hour after the time you set.
+
+## Descriptor backup
+
+The **Descriptor backup** card on the Overview tab shows the wallet's
+descriptor, with its checksum. **Copy descriptor** puts it on the clipboard.
+**Save backup file** writes a small JSON file to the path you choose, reads it
+back to check it, and never replaces an existing file.
+
+To restore, open **Restore from a backup** in the left panel and enter the
+path of the file or paste a descriptor. The app checks the checksum and the
+first address, then adds the wallet to the saved ones. A bare descriptor does
+not say which test network it is for, so pick the network first. Only
+descriptors of wallets that this app can create are accepted.
+
+A backup has no private keys, so it cannot spend. It does show all your
+addresses and your balance to anyone who reads it. You still need the
+recovery phrase.
+
 ## Use
 
 1. Plug in the Jade and turn it on, or start an
@@ -87,7 +153,8 @@ Still true by design:
 
 ## Notes and limits
 
-- Single-sig only. No multisig, no Liquid.
+- Single-sig only, with an optional timelock. No multisig, no Liquid.
+- One timelock per wallet, on all of its coins.
 - The Jade must already be set up with a wallet. This app does not
   create or restore a seed on the device.
 - Signing needs a Jade firmware with `sign_psbt`. Recent firmware

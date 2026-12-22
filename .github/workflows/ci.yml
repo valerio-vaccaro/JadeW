@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check that both changelogs match
+        run: diff <(tail -n +2 CHANGELOG.md) <(tail -n +5 docs/changelog.md)
       - name: Install system libraries
         run: |
           sudo apt-get update

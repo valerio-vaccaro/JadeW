@@ -1,14 +1,22 @@
-//! BDK wallet: watch-only BIP84 wallet built from the Jade account xpub.
+//! BDK wallet: watch-only wallet built from the Jade account xpub, with an
+//! optional timelock on every coin.
 //! Sync and broadcast go through an Esplora server.
 
 use anyhow::{anyhow, bail, Context, Result};
 use bdk_esplora::{esplora_client, EsploraExt};
 use bdk_file_store::Store;
-use bdk_wallet::bitcoin::{Address, Amount, FeeRate, Network, Psbt, Transaction};
+use bdk_wallet::bitcoin::bip32::Xpub;
+use bdk_wallet::bitcoin::hashes::{sha256, Hash};
+use bdk_wallet::bitcoin::{Address, Amount, BlockHash, FeeRate, Network, NetworkKind, OutPoint, Psbt, Transaction, Txid};
 use bdk_wallet::chain::ChainPosition;
+use bdk_wallet::descriptor::calc_checksum;
 use bdk_wallet::{KeychainKind, PersistedWallet, SignOptions, Wallet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
+
+use crate::timelock::{ChainTip, CoinStatus, Confirmation, Need, Timelock};
+pub use crate::timelock::format_unix_time;
 
 pub const HARDENED: u32 = 0x8000_0000;
 
@@ -103,6 +111,11 @@ impl Net {
         format!("{}/address/{address}", self.explorer_base())
     }
 
+    /// Inverse of [`Net::label`].
+    pub fn from_label(label: &str) -> Option<Net> {
+        Net::ALL.into_iter().find(|n| n.label() == label)
+    }
+
     /// Used in wallet file names, so testnet3/4/signet wallets stay separate
     /// even though they share keys and address format.
     pub fn label(&self) -> &'static str {
@@ -140,28 +153,6 @@ pub fn parse_btc_amount(s: &str) -> Option<u64> {
 
 pub fn format_btc(sat: u64) -> String {
     format!("{}.{:08}", sat / 100_000_000, sat % 100_000_000)
-}
-
-/// Format a Unix timestamp (seconds) as `YYYY-MM-DD HH:MM UTC`.
-/// Pure date arithmetic, so no date/time crate is needed.
-pub fn format_unix_time(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let tod = secs % 86_400;
-    let (hour, minute) = (tod / 3600, (tod % 3600) / 60);
-    // Civil-from-days algorithm (Howard Hinnant).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 /// Single-sig address type. The purpose field and descriptor follow the BIP.
@@ -280,15 +271,245 @@ pub fn descriptors(
     (external, internal)
 }
 
+/// Everything that defines a wallet. The descriptor carries all of it except
+/// the exact test network, so backups store the descriptor and the network.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WalletSpec {
+    pub net: Net,
+    pub fingerprint: String,
+    pub xpub: String,
+    /// Always [`AddrKind::NativeSegwit`] when there is a timelock.
+    pub kind: AddrKind,
+    pub account: u32,
+    /// With a timelock the wallet is `wsh(and_v(v:pk(key),lock))`.
+    pub timelock: Option<Timelock>,
+}
+
+/// A descriptor as the Jade `register_descriptor` call takes it.
+pub struct JadeRegistration {
+    pub name: String,
+    pub template: String,
+    pub key: String,
+}
+
+/// Account path of a wallet. Timelocked wallets use the BIP48 P2WSH path,
+/// so they never share keys with a BIP84 wallet of the same seed.
+pub fn wallet_path(net: Net, kind: AddrKind, account: u32, timelock: Option<Timelock>) -> Vec<u32> {
+    match timelock {
+        None => account_path(net, kind, account),
+        Some(_) => [48, net.coin_type(), account, 2].map(|n| n + HARDENED).to_vec(),
+    }
+}
+
+/// The same path for display and descriptors, without the leading `m/`.
+fn wallet_path_body(net: Net, kind: AddrKind, account: u32, timelock: Option<Timelock>) -> String {
+    wallet_path(net, kind, account, timelock)
+        .iter()
+        .map(|n| format!("{}'", n - HARDENED))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn wallet_path_string(net: Net, kind: AddrKind, account: u32, timelock: Option<Timelock>) -> String {
+    format!("m/{}", wallet_path_body(net, kind, account, timelock))
+}
+
+impl WalletSpec {
+    pub fn path(&self) -> Vec<u32> {
+        wallet_path(self.net, self.kind, self.account, self.timelock)
+    }
+
+    pub fn path_string(&self) -> String {
+        wallet_path_string(self.net, self.kind, self.account, self.timelock)
+    }
+
+    pub fn type_label(&self) -> &'static str {
+        match self.timelock {
+            Some(_) => "Timelocked SegWit (P2WSH)",
+            None => self.kind.display(),
+        }
+    }
+
+    /// Script part of the wallet file name and of the default wallet name.
+    pub fn script_slug(&self) -> String {
+        match self.timelock {
+            Some(lock) => format!("wsh-{}", lock.slug()),
+            None => self.kind.short_label().to_string(),
+        }
+    }
+
+    pub fn default_name(&self) -> String {
+        format!("{}-{}-a{}-{}", self.net.label(), self.script_slug(), self.account, self.fingerprint)
+    }
+
+    /// Key with its origin: `[fingerprint/path]xpub`.
+    fn key(&self) -> String {
+        let path = wallet_path_body(self.net, self.kind, self.account, self.timelock);
+        format!("[{}/{path}]{}", self.fingerprint, self.xpub)
+    }
+
+    fn script(&self, key: &str) -> String {
+        match (self.timelock, self.kind) {
+            (Some(lock), _) => format!("wsh(and_v(v:pk({key}),{}))", lock.fragment()),
+            (None, AddrKind::Legacy) => format!("pkh({key})"),
+            (None, AddrKind::NestedSegwit) => format!("sh(wpkh({key}))"),
+            (None, AddrKind::NativeSegwit) => format!("wpkh({key})"),
+            (None, AddrKind::Taproot) => format!("tr({key})"),
+        }
+    }
+
+    /// Receive and change descriptors, without checksums.
+    pub fn descriptors(&self) -> (String, String) {
+        let key = self.key();
+        (self.script(&format!("{key}/0/*")), self.script(&format!("{key}/1/*")))
+    }
+
+    /// Both branches in one descriptor (BIP389 `<0;1>`), with a checksum.
+    /// This is the text to back up.
+    pub fn descriptor(&self) -> String {
+        with_checksum(&self.script(&format!("{}/<0;1>/*", self.key())))
+    }
+
+    /// Rebuild a wallet from [`WalletSpec::descriptor`]. Only the script
+    /// types of this app are accepted, on their standard paths.
+    pub fn from_descriptor(text: &str, net: Net) -> Result<Self> {
+        let text = text.trim();
+        let body = match text.split_once('#') {
+            Some((body, checksum)) => {
+                let expected = calc_checksum(body).map_err(|e| anyhow!("invalid descriptor: {e}"))?;
+                if checksum != expected {
+                    bail!("the descriptor checksum does not match: the text is damaged or was edited");
+                }
+                body
+            }
+            None => text,
+        };
+        let unsupported = || {
+            anyhow!("unsupported descriptor: only single-key wallets made by this app can be restored")
+        };
+        // The key expression sits between the innermost bracket and "/<0;1>/*".
+        let start = body.find('[').ok_or_else(unsupported)?;
+        let end = body.find("/<0;1>/*").ok_or_else(unsupported)?;
+        let key = body.get(start..end).ok_or_else(unsupported)?;
+        let (origin, xpub) = key[1..].split_once(']').ok_or_else(unsupported)?;
+        let mut origin = origin.split('/');
+        let fingerprint = origin.next().unwrap_or_default().to_ascii_lowercase();
+        if fingerprint.len() != 8 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(unsupported());
+        }
+        let path: Vec<u32> = origin
+            .map(|p| p.strip_suffix(['\'', 'h', 'H'])?.parse().ok().filter(|n| *n < HARDENED))
+            .collect::<Option<_>>()
+            .ok_or_else(unsupported)?;
+        let account = *path.get(2).ok_or_else(unsupported)?;
+        let parsed = Xpub::from_str(xpub).context("invalid xpub in the descriptor")?;
+        if (parsed.network == NetworkKind::Main) != net.is_mainnet() {
+            bail!("the descriptor has {} keys, but the network is {}",
+                if parsed.network == NetworkKind::Main { "mainnet" } else { "testnet" }, net.display());
+        }
+        let (kind, timelock) = match (&body[..start], &body[end + "/<0;1>/*".len()..]) {
+            ("pkh(", ")") => (AddrKind::Legacy, None),
+            ("sh(wpkh(", "))") => (AddrKind::NestedSegwit, None),
+            ("wpkh(", ")") => (AddrKind::NativeSegwit, None),
+            ("tr(", ")") => (AddrKind::Taproot, None),
+            ("wsh(and_v(v:pk(", tail) => {
+                let lock = tail
+                    .strip_prefix("),")
+                    .and_then(|t| t.strip_suffix("))"))
+                    .ok_or_else(unsupported)?;
+                (AddrKind::NativeSegwit, Some(Timelock::parse_fragment(lock)?))
+            }
+            _ => return Err(unsupported()),
+        };
+        let spec = Self { net, fingerprint, xpub: xpub.to_string(), kind, account, timelock };
+        let expected: Vec<u32> = spec.path().iter().map(|n| n - HARDENED).collect();
+        if path != expected {
+            bail!("unsupported key path in the descriptor: expected {}", spec.path_string());
+        }
+        Ok(spec)
+    }
+
+    /// Timelocked wallets must be registered on the Jade. The name comes from
+    /// the descriptor, so registering again changes nothing.
+    pub fn jade_registration(&self) -> Option<JadeRegistration> {
+        self.timelock?;
+        let digest = sha256::Hash::hash(self.descriptor().as_bytes()).to_string();
+        Some(JadeRegistration {
+            name: format!("jw-{}", &digest[..10]),
+            template: self.script("@0/<0;1>/*"),
+            key: self.key(),
+        })
+    }
+
+    /// First receive address, to check a restored backup.
+    pub fn first_address(&self) -> Result<String> {
+        let (external, internal) = self.descriptors();
+        let wallet = Wallet::create(external, internal)
+            .network(self.net.bdk_network())
+            .create_wallet_no_persist()
+            .context("the descriptor does not make a valid wallet")?;
+        Ok(wallet.peek_address(KeychainKind::External, 0).address.to_string())
+    }
+}
+
+pub fn with_checksum(descriptor: &str) -> String {
+    let checksum = calc_checksum(descriptor).expect("descriptor characters are valid");
+    format!("{descriptor}#{checksum}")
+}
+
+/// One unspent output, with its lock state at the last known chain tip.
+#[derive(Clone, Debug)]
+pub struct Coin {
+    pub outpoint: OutPoint,
+    pub address: String,
+    pub sat: u64,
+    pub height: Option<u32>,
+    pub confirmations: u32,
+    pub status: CoinStatus,
+}
+
 pub type WalletStore = Store<bdk_wallet::ChangeSet>;
 
 pub struct AppWallet {
     pub wallet: PersistedWallet<WalletStore>,
     pub persister: WalletStore,
-    pub net: Net,
-    pub kind: AddrKind,
-    pub account: u32,
+    pub spec: WalletSpec,
     pub esplora_url: String,
+    /// Chain tip with its median time, read at the last sync.
+    tip: Option<ChainTip>,
+    /// Block hash of a coin to the MTP of the block before it, where its
+    /// relative time lock starts.
+    start_mtps: HashMap<BlockHash, u64>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The parts of an Esplora `/block/:hash` reply that timelocks need.
+#[derive(serde::Deserialize)]
+struct BlockInfo {
+    height: u32,
+    mediantime: u64,
+    previousblockhash: Option<String>,
+}
+
+fn esplora_get(base: &str, path: &str) -> Result<String> {
+    validate_esplora_url(base)?;
+    ureq::get(&format!("{}/{path}", base.trim().trim_end_matches('/')))
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| anyhow!("Esplora request {path} failed: {e}"))?
+        .into_string()
+        .with_context(|| format!("reading Esplora reply to {path}"))
+}
+
+fn esplora_block(base: &str, hash: &str) -> Result<BlockInfo> {
+    let text = esplora_get(base, &format!("block/{hash}"))?;
+    serde_json::from_str(&text).context("Esplora returned an unexpected block")
 }
 
 /// `{base}/blocks/tip/height` for an Esplora base URL (trailing slash ok).
@@ -331,9 +552,20 @@ pub fn validate_esplora_url(url: &str) -> Result<()> {
     bail!("Esplora URL must be https:// (http:// is only allowed for localhost): {url}")
 }
 
-fn wallet_file(net: Net, fingerprint: &str, kind: AddrKind, account: u32) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
-    let dir = PathBuf::from(home).join(".jade-wallet");
+/// The user's home folder. Windows sets `USERPROFILE` instead of `HOME`.
+pub fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `~/.jade-wallet`, created if missing and readable only by its owner.
+pub fn data_dir() -> Result<PathBuf> {
+    let dir = home_dir()
+        .ok_or_else(|| anyhow!("no home folder: HOME or USERPROFILE is not set"))?
+        .join(".jade-wallet");
     std::fs::create_dir_all(&dir)?;
     // The store holds xpubs: anyone with them can watch every address.
     // Keep the wallet directory owner-only.
@@ -342,25 +574,14 @@ fn wallet_file(net: Net, fingerprint: &str, kind: AddrKind, account: u32) -> Res
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    Ok(dir.join(format!(
-        "wallet-{}-{}-a{}-{fingerprint}.db",
-        net.label(),
-        kind.short_label(),
-        account
-    )))
+    Ok(dir)
 }
 
 impl AppWallet {
-    pub fn load_or_create(
-        net: Net,
-        fingerprint: &str,
-        account_xpub: &str,
-        esplora_url: &str,
-        kind: AddrKind,
-        account: u32,
-    ) -> Result<Self> {
-        let (external, internal) = descriptors(net, fingerprint, account_xpub, kind, account);
-        let file = wallet_file(net, fingerprint, kind, account)?;
+    pub fn load_or_create(spec: WalletSpec, esplora_url: &str) -> Result<Self> {
+        let (external, internal) = spec.descriptors();
+        let net = spec.net;
+        let file = data_dir()?.join(format!("wallet-{}.db", spec.default_name()));
         let mut persister = Store::<bdk_wallet::ChangeSet>::open_or_create_new(b"JADEWALLET", &file)
             .with_context(|| format!("opening wallet store {}", file.display()))?;
         let wallet_opt = Wallet::load()
@@ -380,10 +601,10 @@ impl AppWallet {
         Ok(Self {
             wallet,
             persister,
-            net,
-            kind,
-            account,
+            spec,
             esplora_url: esplora_url.to_string(),
+            tip: None,
+            start_mtps: HashMap::new(),
         })
     }
 
@@ -494,8 +715,108 @@ impl AppWallet {
         progress(format!(
             "Checked addresses: external 0..{ext_end} ({ext_after} revealed), change 0..{int_end} ({int_after} revealed)"
         ));
+        if let Err(e) = self.refresh_chain_times() {
+            progress(format!("Warning: could not read block times ({e:#}); time-locked coins stay locked and estimates are rough"));
+        }
         progress(format!("Sync applied and saved ({}s total)", elapsed(started)));
         Ok(())
+    }
+
+    /// Read the tip's median time, and where the relative time lock of each
+    /// coin starts. Other wallets skip the network requests.
+    fn refresh_chain_times(&mut self) -> Result<()> {
+        self.tip = None;
+        let height = self.wallet.latest_checkpoint().height();
+        let time_based = matches!(
+            self.spec.timelock,
+            Some(Timelock::AbsoluteTime(_) | Timelock::RelativeTime(_))
+        );
+        if !time_based {
+            self.tip = Some(ChainTip { height, mtp: None, seen_at: unix_now() });
+            return Ok(());
+        }
+        let hash = esplora_get(&self.esplora_url, "blocks/tip/hash")?;
+        let tip = esplora_block(&self.esplora_url, hash.trim())?;
+        self.tip = Some(ChainTip { height: tip.height, mtp: Some(tip.mediantime), seen_at: unix_now() });
+        if !matches!(self.spec.timelock, Some(Timelock::RelativeTime(_))) {
+            return Ok(());
+        }
+        // Coins that count as spendable with the later block time do not need
+        // the exact start.
+        let blocks: HashSet<BlockHash> = self
+            .wallet
+            .list_unspent()
+            .zip(self.coins())
+            .filter(|(_, coin)| !coin.status.is_spendable())
+            .filter_map(|(utxo, _)| match utxo.chain_position {
+                ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.hash),
+                _ => None,
+            })
+            .filter(|hash| !self.start_mtps.contains_key(hash))
+            .collect();
+        for hash in blocks {
+            let block = esplora_block(&self.esplora_url, &hash.to_string())?;
+            if let Some(previous) = block.previousblockhash {
+                let start = esplora_block(&self.esplora_url, &previous)?.mediantime;
+                self.start_mtps.insert(hash, start);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every unspent output, in the order of BDK's `list_unspent`.
+    pub fn coins(&self) -> Vec<Coin> {
+        let tip = self.tip.unwrap_or_else(|| ChainTip {
+            height: self.wallet.latest_checkpoint().height(),
+            mtp: None,
+            seen_at: unix_now(),
+        });
+        let coinbase: HashSet<Txid> = self
+            .wallet
+            .transactions()
+            .filter(|tx| tx.tx_node.tx.is_coinbase())
+            .map(|tx| tx.tx_node.txid)
+            .collect();
+        self.wallet
+            .list_unspent()
+            .map(|utxo| {
+                let confirmed = match utxo.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => Some(Confirmation {
+                        height: anchor.block_id.height,
+                        start_mtp: self
+                            .start_mtps
+                            .get(&anchor.block_id.hash)
+                            .copied()
+                            .unwrap_or(anchor.confirmation_time),
+                    }),
+                    ChainPosition::Unconfirmed { .. } => None,
+                };
+                let lock = match &self.spec.timelock {
+                    Some(lock) => lock.need(confirmed),
+                    None => Some(Need::default()),
+                };
+                let status = match lock {
+                    Some(mut need) => {
+                        // Mined coins also need 100 confirmations.
+                        if let (true, Some(c)) = (coinbase.contains(&utxo.outpoint.txid), confirmed) {
+                            need.height = need.height.max(c.height + 99);
+                        }
+                        need.status(&tip)
+                    }
+                    None => CoinStatus::AwaitingConfirmation,
+                };
+                Coin {
+                    outpoint: utxo.outpoint,
+                    address: Address::from_script(&utxo.txout.script_pubkey, self.spec.net.bdk_network())
+                        .map(|a| a.to_string())
+                        .unwrap_or_default(),
+                    sat: utxo.txout.value.to_sat(),
+                    height: confirmed.map(|c| c.height),
+                    confirmations: confirmed.map_or(0, |c| (tip.height + 1).saturating_sub(c.height)),
+                    status,
+                }
+            })
+            .collect()
     }
 
     pub fn balance(&self) -> Amount {
@@ -596,24 +917,42 @@ impl AppWallet {
             bail!("invalid fee rate");
         }
         let fee_rate = FeeRate::from_sat_per_kwu(sat_per_kwu);
+        let (locked, open): (Vec<Coin>, Vec<Coin>) =
+            self.coins().into_iter().partition(|c| !c.status.is_spendable());
+        let total = |coins: &[Coin]| coins.iter().map(|c| c.sat).sum::<u64>();
+        let funds = format!(
+            "building transaction ({} sat spendable, {} sat locked)",
+            total(&open),
+            total(&locked)
+        );
         let mut builder = self.wallet.build_tx();
+        // BDK does not know which coins are still timelocked.
+        builder.unspendable(locked.iter().map(|c| c.outpoint).collect());
         for (to_address, amount_sat) in recipients {
             let address = Address::from_str(to_address)
                 .with_context(|| format!("invalid destination address: {to_address}"))?
-                .require_network(self.net.bdk_network())
+                .require_network(self.spec.net.bdk_network())
                 .context("destination address is for the wrong network")?;
             builder.add_recipient(address.script_pubkey(), Amount::from_sat(*amount_sat));
         }
         builder.fee_rate(fee_rate);
-        let psbt = builder.finish().context("building transaction (insufficient funds?)")?;
+        let psbt = builder.finish().context(funds)?;
         Ok(psbt)
     }
 
     /// Finalize a Jade-signed PSBT and extract the final transaction.
     pub fn finalize(&self, mut signed_psbt: Psbt) -> Result<Transaction> {
-        self.wallet
-            .finalize_psbt(&mut signed_psbt, SignOptions::default())
-            .context("finalizing PSBT (did Jade sign all inputs?)")?;
+        // BDK compares every lock with a block height, which is wrong for time
+        // locks. `build_psbt` already left out coins that are still locked and
+        // the network checks again, so let BDK assume that locks have passed.
+        let options = SignOptions { assume_height: Some(u32::MAX), ..Default::default() };
+        let complete = self
+            .wallet
+            .finalize_psbt(&mut signed_psbt, options)
+            .context("finalizing PSBT")?;
+        if !complete {
+            bail!("the signed transaction is incomplete (did the Jade sign all inputs?)");
+        }
         signed_psbt
             .extract_tx()
             .context("extracting final transaction")
@@ -633,6 +972,153 @@ mod tests {
     // BIP84 test vector (mnemonic "abandon" x11 + "about"), account m/84'/0'/0'.
     const ACCOUNT_XPUB: &str = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj";
     const MASTER_XPUB: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+
+    const TPUB: &str = "tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuT52MhJ";
+
+    fn signet_spec(timelock: Option<Timelock>) -> WalletSpec {
+        WalletSpec {
+            net: Net::Signet,
+            fingerprint: "73c5da0a".into(),
+            xpub: TPUB.into(),
+            kind: AddrKind::NativeSegwit,
+            account: 0,
+            timelock,
+        }
+    }
+
+    const LOCKS: [Timelock; 4] = [
+        Timelock::AbsoluteHeight(150),
+        Timelock::AbsoluteTime(1_800_000_000),
+        Timelock::RelativeBlocks(10),
+        Timelock::RelativeTime(169),
+    ];
+
+    #[test]
+    fn descriptors_round_trip() {
+        for kind in AddrKind::ALL {
+            let spec = WalletSpec { kind, account: 3, ..signet_spec(None) };
+            assert_eq!(WalletSpec::from_descriptor(&spec.descriptor(), Net::Signet).unwrap(), spec);
+            // Same output as the plain function, so existing wallet files load.
+            assert_eq!(spec.descriptors(), descriptors(Net::Signet, "73c5da0a", TPUB, kind, 3));
+        }
+        for lock in LOCKS {
+            let spec = signet_spec(Some(lock));
+            let text = spec.descriptor();
+            assert!(text.contains(&format!("),{}))#", lock.fragment())), "{text}");
+            assert_eq!(WalletSpec::from_descriptor(&text, Net::Signet).unwrap(), spec);
+            assert!(spec.first_address().unwrap().starts_with("tb1q"));
+            assert!(spec.jade_registration().unwrap().name.len() < 16);
+        }
+        assert!(signet_spec(None).jade_registration().is_none());
+    }
+
+    #[test]
+    fn bad_descriptors_are_rejected() {
+        let good = signet_spec(Some(Timelock::RelativeBlocks(144))).descriptor();
+        let body = good.split('#').next().unwrap();
+        let reject = |text: &str, net| assert!(WalletSpec::from_descriptor(text, net).is_err(), "{text}");
+        reject(&good.replace("older(144)", "older(145)"), Net::Signet); // checksum
+        reject(&good, Net::Mainnet);
+        reject(&body.replace("48'", "49'"), Net::Signet);
+        reject(&body.replace("older(144)", "sha256(00)"), Net::Signet);
+        reject(&body.replace("<0;1>", "<2;3>"), Net::Signet);
+        reject("", Net::Signet);
+        reject("/<0;1>/*[", Net::Signet);
+        reject("wpkh([é/<0;1>/*)", Net::Signet);
+        // Without a checksum, and with h for hardened steps, it still loads.
+        assert!(WalletSpec::from_descriptor(&body.replace('\'', "h"), Net::Signet).is_ok());
+    }
+
+    /// Wallet with two coins confirmed at heights 100 and 105, tip at 111.
+    fn funded(lock: Option<Timelock>, tip_mtp: Option<u64>) -> AppWallet {
+        use bdk_wallet::bitcoin::{absolute, transaction, TxOut};
+        use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxUpdate};
+        let file = std::env::temp_dir().join(format!(
+            "jadew-funded-{}-{:?}.db", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&file);
+        let spec = signet_spec(lock);
+        let (external, internal) = spec.descriptors();
+        let mut persister = Store::open_or_create_new(b"JADEWALLET", &file).unwrap();
+        let mut wallet = Wallet::create(external, internal)
+            .network(Network::Signet)
+            .create_wallet(&mut persister)
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let mut chain = wallet.latest_checkpoint();
+        let mut update = TxUpdate::default();
+        for (height, sat) in [(100u32, 50_000u64), (105, 70_000), (111, 0)] {
+            let block = BlockId { height, hash: BlockHash::from_byte_array([height as u8; 32]) };
+            chain = chain.push(block).unwrap();
+            if sat == 0 {
+                continue;
+            }
+            let address = wallet.reveal_next_address(KeychainKind::External).address;
+            let tx = Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![bdk_wallet::bitcoin::TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([height as u8; 32]), 0),
+                    ..Default::default()
+                }],
+                output: vec![TxOut { value: Amount::from_sat(sat), script_pubkey: address.script_pubkey() }],
+            };
+            let anchor = ConfirmationBlockTime { block_id: block, confirmation_time: height as u64 * 600 };
+            update.anchors.insert((anchor, tx.compute_txid()));
+            update.txs.push(tx.into());
+        }
+        wallet
+            .apply_update(bdk_wallet::Update { chain: Some(chain), tx_update: update, ..Default::default() })
+            .unwrap();
+        AppWallet {
+            wallet,
+            persister,
+            spec,
+            esplora_url: String::new(),
+            tip: Some(ChainTip { height: 111, mtp: tip_mtp, seen_at: 1_000_000 }),
+            start_mtps: HashMap::new(),
+        }
+    }
+
+    fn open_coins(w: &AppWallet) -> Vec<u64> {
+        let mut sats: Vec<u64> =
+            w.coins().iter().filter(|c| c.status.is_spendable()).map(|c| c.sat).collect();
+        sats.sort();
+        sats
+    }
+
+    #[test]
+    fn coins_unlock_per_wallet_lock() {
+        assert_eq!(open_coins(&funded(None, None)), [50_000, 70_000]);
+        assert_eq!(open_coins(&funded(Some(Timelock::AbsoluteHeight(111)), None)), [50_000, 70_000]);
+        assert!(open_coins(&funded(Some(Timelock::AbsoluteHeight(112)), None)).is_empty());
+        // Only the older coin is 10 blocks deep.
+        assert_eq!(open_coins(&funded(Some(Timelock::RelativeBlocks(10)), None)), [50_000]);
+        // One unit after 100 * 600 seconds, but not after 105 * 600.
+        let relative = Some(Timelock::RelativeTime(1));
+        assert_eq!(open_coins(&funded(relative, Some(60_512))), [50_000]);
+        assert!(open_coins(&funded(relative, None)).is_empty());
+        let absolute = Some(Timelock::AbsoluteTime(1_800_000_000));
+        assert!(open_coins(&funded(absolute, Some(1_800_000_000))).is_empty());
+        assert_eq!(open_coins(&funded(absolute, Some(1_800_000_001))).len(), 2);
+    }
+
+    #[test]
+    fn locked_coins_are_never_selected() {
+        let to = signet_spec(None).first_address().unwrap();
+        let mut w = funded(Some(Timelock::RelativeBlocks(10)), None);
+        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0).unwrap();
+        assert_eq!(psbt.unsigned_tx.input.len(), 1);
+        assert_eq!(psbt.inputs[0].witness_utxo.as_ref().unwrap().value.to_sat(), 50_000);
+        assert_eq!(psbt.unsigned_tx.input[0].sequence.to_consensus_u32(), 10);
+        let err = w.build_psbt(&[(to.clone(), 60_000)], 1.0).unwrap_err();
+        assert!(format!("{err:#}").contains("70000 sat locked"), "{err:#}");
+
+        let mut w = funded(Some(Timelock::AbsoluteTime(1_800_000_000)), Some(1_800_000_001));
+        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0).unwrap();
+        assert_eq!(psbt.unsigned_tx.lock_time.to_consensus_u32(), 1_800_000_000);
+        // An unsigned transaction must not pass as final.
+        assert!(w.finalize(psbt).is_err());
+    }
 
     #[test]
     fn descriptors_are_bip84_wpkh() {
@@ -752,15 +1238,7 @@ mod tests {
         let dir = std::path::PathBuf::from("/tmp/jadew-cancel-test");
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("HOME", &dir);
-        let tpub = "tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuT52MhJ";
-        let mut w = AppWallet::load_or_create(
-            Net::Signet,
-            "73c5da0a",
-            tpub,
-            "https://mempool.space/signet/api",
-            AddrKind::NativeSegwit,
-            0,
-        )
+        let mut w = AppWallet::load_or_create(signet_spec(None), "https://mempool.space/signet/api")
         .unwrap();
         let cancelled = AtomicBool::new(true);
         let err = w.sync(&cancelled, &mut |_| {}).unwrap_err();
@@ -875,15 +1353,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("HOME", &dir);
-        let tpub = "tpubDCBWBScQPGv4Xk3JSbhw6wYYpayMjb2eAYyArpbSqQTbLDpphHGAetB6VQgVeftLML8vDSUEWcC2xDi3qJJ3YCDChJDvqVzpgoYSuT52MhJ";
-        let mut w = AppWallet::load_or_create(
-            Net::Signet,
-            "73c5da0a",
-            tpub,
-            "https://mempool.space/signet/api",
-            AddrKind::NativeSegwit,
-            0,
-        )
+        let mut w = AppWallet::load_or_create(signet_spec(None), "https://mempool.space/signet/api")
         .unwrap();
         // Nothing revealed yet: first unused is index 0.
         assert_eq!(w.next_unused_index(), 0);
