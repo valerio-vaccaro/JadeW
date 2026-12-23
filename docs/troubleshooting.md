@@ -29,11 +29,13 @@ For emulator problems, see [Emulator](emulator.md#problems).
 
 ## Sync
 
-**`Esplora full scan failed … the timeout of the request was reached`.**
+**`Esplora sync failed` or `Esplora full scan failed … the timeout of the request was reached`.**
 The Esplora server took more than 30 seconds to answer. Public servers can
-be slow or limit requests. Press **Sync wallet** to try again, or use
-another server: press **Disconnect**, change the URL, press **Check**, and
-connect again. Public alternatives run by Blockstream:
+be slow or limit requests. The app tries three times, with fewer requests at
+once each time. If that is not enough, press **Sync wallet** to try again, or use
+another server: press **Disconnect**, then **Add new wallet**. Pick the same
+settings, change the URL under **Advanced**, press **Check**, and connect again. Public
+alternatives run by Blockstream:
 
 | Network | URL |
 | --- | --- |

@@ -7,18 +7,19 @@ This page describes the Jade Wallet window area by area. For installation, see [
 
 ## Window layout
 
-The window opens at 1120 × 800 px and can be resized down to a minimum
-of 900 × 620 px. The central area always uses the full width left by
-the side panel, at any window size.
+The window opens at 1360 × 800 px and can be resized down to a minimum
+of 1190 × 620 px. The central area always uses the full width left by
+the side panels, at any window size.
 
 ![Overview tab](screenshots/overview.png)
 
-The window has four zones:
+The window has five zones:
 
 - a header bar at the top,
-- a fixed left panel (302 px) with the connection and wallet cards,
+- a fixed left panel (302 px) with the wallets,
+- a fixed right panel (290 px) with the Jade status and connection,
 - the tabbed central area,
-- a log panel at the bottom, to the right of the left panel.
+- a log panel at the bottom, between the side panels.
 
 Small animations show the app is alive: the Jade logo in the header
 breathes and rocks gently, the status dot pulses, a shimmer bar runs
@@ -48,15 +49,39 @@ header.
 
 ## Left panel
 
-The left panel scrolls vertically if the window is short. It contains
-these cards:
+The left panel is for the wallets. It scrolls vertically if the window is
+short. It contains these cards:
 
 ### Saved wallets
 
-One row per [saved wallet](wallet.md#saved-wallets), with its network, type
-and timelock. **Open** loads it without a Jade. The bin button removes it
-after a second click within 3 seconds. **Restore from a backup** takes the
-path of a backup file, or a descriptor.
+One row per [saved wallet](wallet.md#saved-wallets), with its network, type,
+master fingerprint and timelock (or "no timelock"). **Open** loads it without
+a Jade. The bin button removes it after a second click within 3 seconds.
+
+**Add new wallet** opens the [new wallet form](#new-wallet-form) in the
+central area, and **Cancel new wallet** closes it. While a wallet is open,
+**Close wallet** takes its place: close it to open or add another one.
+**Restore from a backup** takes the path of a backup file, or a descriptor
+with the network it is for.
+
+### Open wallet, not saved
+
+Appears above the list until you save the open wallet. Enter a name and press
+**Save wallet**. Saving writes the fingerprint and timelock to the log.
+
+## Right panel
+
+The right panel is for the Jade.
+
+### Jade status
+
+Shows "Not connected" and what the Jade is needed for, or for a connected Jade its state, the master fingerprint, the network, the
+firmware version, the board type, Bluetooth presence (a Bluetooth
+icon with the device config, "BLE" or "NORADIO"), and the battery
+status (an icon by charge level, the firmware level from 0 to 5, the
+measured voltage when reported, and a charging marker). Below that
+is a warning to compare the fingerprint with your Jade and backup before trusting
+addresses from this app.
 
 ### Connection
 
@@ -71,75 +96,22 @@ path of a backup file, or a descriptor.
     **Connect** stays disabled until it is fixed. Amber notes remind
     you that emulators are for testing only, and warn when the address
     is not on this computer.
-- **Network**: pill buttons for Mainnet, Testnet v3, Testnet v4 and
-  Signet. They are disabled while connected or busy. For test
-  networks, a hint explains that the Jade sees them all as "testnet"
-  and must allow test networks.
-
-### Timelock (optional)
-
-**Off**, **Absolute** or **Relative**. It starts on Off, which gives a normal
-wallet. For the other two, choose blocks or time and enter the value. The app
-repeats what it understood in amber, or shows an error in red. The address
-type is then fixed to P2WSH. For an open wallet, the card shows its lock. See
-[timelocked wallets](wallet.md#timelocked-wallets).
-
-### Account
-
-- **Address type**: a drop-down with Legacy (BIP44), Nested SegWit
-  (BIP49), Native SegWit (BIP84) and Taproot (BIP86). Disabled while
-  connected or busy. Taproot shows a warning that signing needs recent
-  Jade firmware.
-- **Subaccount**: the `account'` number. The resulting derivation path and
-  Jade variant are shown below it.
-
-### Esplora server
-
-The server URL for the selected network, in a text field next to a **Check**
-button. The button asks the written server for its tip height and logs the
-result, so you can verify the server works before connecting. Editing is
-disabled while a wallet is open. **Reset to default server** restores the
-default URL for the network.
 
 ### Connect button
 
-This stays at the bottom of the left panel while the cards scroll.
+This stays at the bottom of the right panel while the cards scroll. It
+needs an open wallet or the new wallet form.
 
 - **Connect & unlock Jade** (primary button) starts the connection;
   you then enter the PIN on the Jade itself. If the Jade sends no
   reply within 10 seconds, the connection aborts with an error. Once
-  connected, this becomes a **Disconnect** button, and the wallet
-  syncs automatically. The Jade card then shows the refreshed
+  connected, this becomes a **Disconnect** button, which also closes
+  the wallet. A new wallet syncs automatically. The Jade card then shows the refreshed
   unlocked state reported by the device after authentication.
 
 | USB serial | Emulator (TCP) |
 | --- | --- |
 | ![USB serial settings](screenshots/connect-serial.png) | ![Emulator settings](screenshots/connect-tcp.png) |
-
-### Jade card (only when connected)
-
-Shows the Jade state, the master fingerprint, the network, the
-firmware version, the board type, Bluetooth presence (a Bluetooth
-icon with the device config, "BLE" or "NORADIO"), and the battery
-status (an icon by charge level, the firmware level from 0 to 5, the
-measured voltage when reported, and a charging marker). Below that
-is the account xpub with a **Copy xpub** button, and a warning to
-compare the fingerprint with your Jade and backup before trusting
-addresses from this app.
-
-### Wallet card (only with an open wallet)
-
-Shows the balance in BTC with an animated counter, the same amount in
-sat, and a **Sync wallet** button. Sync also starts automatically
-when the Jade connects. While a sync runs, the button becomes
-**Abort sync**, which cancels the sync; the wallet is not saved from
-a cancelled sync. The card also shows the wallet type and timelock, and a
-name field with **Save wallet**.
-
-### Get started card (only without an open wallet)
-
-A short numbered list of the first steps, plus the note that keys
-never leave the Jade and this app stores only public keys.
 
 ## Central tabs
 
@@ -147,21 +119,62 @@ Five tabs span the full width of the central area in equal shares.
 Tabs other than Overview are disabled until a wallet is open. **Verify**
 and signing also need the Jade.
 
-### Overview
+### Overview without an open wallet
 
-- **Balance** card: the balance in BTC and sat, the network name, and
-  a **Sync** button on the right edge. Below are the spendable and locked
-  amounts and the next estimated release.
+Explains how the wallet works: the Jade keeps the keys, the app watches the
+coins, and you approve payments on the Jade. **Add new wallet** starts the
+form.
+
+![Overview tab without a wallet](screenshots/welcome.png)
+
+### New wallet form
+
+The settings are fixed once the wallet exists. The steps are:
+
+- **Network**: pill buttons for Mainnet, Testnet v3, Testnet v4 and
+  Signet. The Jade sees all test networks as "testnet" and must allow them.
+- **Address type**: a drop-down with Legacy (BIP44), Nested SegWit
+  (BIP49), Native SegWit (BIP84) and Taproot (BIP86). Taproot shows a
+  warning that signing needs recent Jade firmware.
+- **Timelock (optional)**: **Off**, **Absolute** or **Relative**. It starts
+  on Off, which gives a normal wallet. For the other two, choose blocks or
+  time and enter the value. The app repeats what it understood in amber, or
+  shows an error in red. The address type is then fixed to P2WSH. See
+  [timelocked wallets](wallet.md#timelocked-wallets).
+- **Connect the Jade**: choose its connection in the right panel and press
+  **Connect & unlock Jade** there. The wallet opens once the Jade has sent
+  its public key. Then name it and save it.
+
+**Advanced** holds the settings most people never need:
+
+- **Subaccount**: the `account'` number. The resulting derivation path and
+  Jade variant are shown below it.
+- **Esplora server**: the server URL for the selected network, next to a
+  **Check** button. The button asks the written server for its tip height
+  and logs the result, so you can verify the server works before
+  connecting. **Reset to default server** restores the default URL for the
+  network.
+
+### Overview of an open wallet
+
+- **Balance** card: the balance in BTC with an animated counter, the same
+  amount in sat, the network, and a **Sync** button. Sync also starts
+  automatically when a wallet opens. While it runs, the button becomes
+  **Abort sync**; the wallet is not saved from a cancelled sync. Below are
+  the spendable and locked amounts and the next estimated release, and a
+  note when the wallet is watch-only.
+- **Latest activity** card: the five most recent transactions. The txid and
+  an **Explorer** link are on the left; the amount, fee, date and block
+  height or "unconfirmed" are aligned to the right edge.
+- **Wallet details** card: network, address type, timelock (or "no
+  timelock"), master fingerprint, derivation path, Esplora server, and the
+  account xpub with **Copy xpub**. A saved wallet shows its xpub without a
+  Jade; for a new wallet, it comes from the Jade when you connect. For a
+  saved wallet, you can also save it under another name here.
 - **Descriptor backup** card: the descriptor, **Copy descriptor**, and
-  **Save backup file** with the target path.
+  **Save backup file** with the target path. For a timelocked wallet it is
+  right below the balance, because the recovery phrase alone is not enough.
   See [descriptor backup](wallet.md#descriptor-backup).
-- **Quick actions** card: shortcuts to the Receive, Send, Coins and
-  Transactions tabs. Disabled without an open wallet, with an amber hint
-  to connect the Jade in the left panel.
-- **Latest activity** card (only with an open wallet): the five most
-  recent transactions. The txid and an **Explorer** link are on the
-  left; the amount, fee, date and block height or "unconfirmed" are
-  aligned to the right edge.
 
 ### Receive
 

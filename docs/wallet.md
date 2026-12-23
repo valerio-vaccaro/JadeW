@@ -21,12 +21,13 @@ v4 and signet all use Jade `testnet`. They share testnet keys and
 `tb1` addresses. BDK and the Esplora server keep the three chains
 apart, and each one gets its own wallet file. The Jade must allow
 test networks for the last three. You can edit the Esplora server per
-network in the left panel. Disconnect before you change network.
+network under **Add new wallet**, **Advanced**, in the left panel. Close the open
+wallet first.
 
 ## Address types and subaccounts
 
-Pick the address type and subaccount (the `account'` path element)
-before you connect. Each type and account gets its own wallet file
+Press **Add new wallet** and pick the address type and subaccount (the
+`account'` path element) before you connect. Each type and account gets its own wallet file
 and its own account xpub from the Jade.
 
 | Type | Path | Descriptor | Jade variant |
@@ -43,7 +44,7 @@ up to 200. Taproot signing needs recent Jade firmware.
 
 ## Saved wallets
 
-Give the open wallet a name in the **Wallet** card and press **Save
+Give the open wallet a name in the left panel and press **Save
 wallet**. It then appears under **Saved wallets** in the left panel, where
 **Open** loads it without the Jade: you can sync, see balances and coins,
 and get addresses. To verify an address or sign, press **Connect & unlock
@@ -54,7 +55,7 @@ keys only. Removing one from the list deletes that file, not your coins.
 
 ## Timelocked wallets
 
-A timelock is optional. The **Timelock** card starts on **Off**, which gives a
+A timelock is optional. The timelock in the **Add new wallet** form starts on **Off**, which gives a
 normal wallet. To use one, choose **Absolute** or **Relative** before you
 connect. It applies to every coin the wallet receives.
 
@@ -100,7 +101,7 @@ back to check it, and never replaces an existing file.
 To restore, open **Restore from a backup** in the left panel and enter the
 path of the file or paste a descriptor. The app checks the checksum and the
 first address, then adds the wallet to the saved ones. A bare descriptor does
-not say which test network it is for, so pick the network first. Only
+not say which test network it is for, so pick the network there first. Only
 descriptors of wallets that this app can create are accepted.
 
 A backup has no private keys, so it cannot spend. It does show all your

@@ -282,6 +282,11 @@ fn send_saved(tx: &Sender<Event>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The timelock of a wallet in words, also when there is none.
+fn timelock_text(spec: &WalletSpec) -> String {
+    spec.timelock.map_or_else(|| "no timelock".to_string(), |lock| lock.describe())
+}
+
 /// Commands on saved wallets and backups.
 fn handle_saved(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) -> anyhow::Result<()> {
     let log = |s: String| {
@@ -295,7 +300,12 @@ fn handle_saved(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) -> anyho
         Command::SaveWallet { name } => {
             let wallet = open_wallet(st, name.trim().to_string())?;
             SavedWallets::open_default()?.save(&wallet)?;
-            log(format!("Wallet saved as \"{}\".", wallet.name));
+            log(format!(
+                "Wallet saved as \"{}\". Fingerprint {}, {}.",
+                wallet.name,
+                wallet.spec.fingerprint,
+                timelock_text(&wallet.spec)
+            ));
         }
         Command::OpenSaved { name } => {
             if st.wallet.is_some() {
@@ -788,7 +798,7 @@ enum Tab {
     Transactions,
 }
 
-/// Timelock choices in the left panel.
+/// Timelock choices in the new wallet form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockMode {
     None,
@@ -868,6 +878,8 @@ struct App {
     connected: bool,
     /// The open wallet. Without a Jade it is watch-only.
     wallet: Option<WalletSpec>,
+    /// The new wallet form is open.
+    adding: bool,
     lock_mode: LockMode,
     lock_text: String,
     saved: Vec<SavedWallet>,
@@ -944,6 +956,7 @@ impl App {
             force_quit_armed_until: 0.0,
             connected: false,
             wallet: None,
+            adding: false,
             lock_mode: LockMode::None,
             lock_text: String::new(),
             saved: Vec::new(),
@@ -969,7 +982,7 @@ impl App {
             signed_hex: String::new(),
             signed_details: String::new(),
             demo,
-            log: vec!["Ready. Open a saved wallet, or connect a Jade over USB or an emulated Jade over TCP.".to_string()],
+            log: vec!["Ready. Open a saved wallet, or add a new one from a Jade over USB or an emulated Jade over TCP.".to_string()],
         };
         if !demo {
             app.send_cmd(Command::ListSaved);
@@ -1049,6 +1062,15 @@ impl App {
                 "Demo mode: sample data, no Jade connected.".to_string(),
             ];
         }
+        // Demo of the new wallet form: --demo --new-wallet
+        if demo && args.iter().any(|a| a == "--new-wallet") {
+            app.wallet_closed();
+            app.adding = true;
+        }
+        // Demo without an open wallet: --demo --no-wallet
+        if demo && args.iter().any(|a| a == "--no-wallet") {
+            app.wallet_closed();
+        }
         app
     }
 
@@ -1069,6 +1091,7 @@ impl App {
         self.backup_path = format!("~/{}-backup.json", self.save_name.replace(' ', "-"));
         self.backup_written.clear();
         self.wallet = Some(spec);
+        self.adding = false;
     }
 
     /// Forget the open wallet and the Jade.
@@ -1346,104 +1369,41 @@ impl App {
             });
     }
 
+    /// Left column: choose a wallet.
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
             .resizable(false)
             .exact_width(302.0)
             .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::same(14.0)))
             .show(ctx, |ui| {
-                let lock = self.chosen_timelock();
-                self.connect_bar(ui, &lock);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                self.saved_card(ui);
-                let editable = self.wallet.is_none() && !self.busy;
-                card(ui, "CONNECTION", |ui| {
-                    self.link_picker(ui);
+                    self.saved_card(ui);
+                });
+            });
+    }
 
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Network").color(MUTED).size(12.0));
-                    ui.horizontal_wrapped(|ui| {
-                        for net in Net::ALL {
-                            if choice_pill(ui, editable, self.net == net, net.display()) {
-                                self.net = net;
+    /// Right column: the Jade, its connection and its status.
+    fn jade_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("jade_panel")
+            .resizable(false)
+            .exact_width(290.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin::same(14.0)))
+            .show(ctx, |ui| {
+                self.connect_bar(ui);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    card(ui, "JADE STATUS", |ui| {
+                        if !self.connected {
+                            ui.label(RichText::new("Not connected").strong().color(RED));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Connect it to:").strong().size(12.0));
+                            for text in ["add a new wallet", "verify an address on its screen", "sign a payment"] {
+                                ui.label(RichText::new(format!("{} {text}", icon::CHECK)).color(MUTED).size(12.0));
                             }
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Not needed to see the balance or get an address of a saved wallet.").color(MUTED).size(12.0));
+                            return;
                         }
-                    });
-                    if !self.net.is_mainnet() {
-                        ui.label(RichText::new("Jade sees test networks as “testnet”. It must allow test networks.").color(MUTED).size(11.5));
-                    }
-
-                });
-
-                self.timelock_card(ui, editable, &lock);
-
-                card(ui, "ACCOUNT", |ui| {
-                    ui.label(RichText::new("Address type").color(MUTED).size(12.0));
-                    let timelocked = match &self.wallet {
-                        Some(w) => w.timelock.is_some(),
-                        None => self.lock_mode != LockMode::None,
-                    };
-                    ui.add_enabled_ui(editable && !timelocked, |ui| {
-                        egui::ComboBox::from_id_salt("addr_kind")
-                            .width(ui.available_width())
-                            .selected_text(if timelocked { "Timelocked SegWit (P2WSH)" } else { self.addr_kind.display() })
-                            .show_ui(ui, |ui| {
-                                for kind in AddrKind::ALL {
-                                    ui.selectable_value(&mut self.addr_kind, kind, kind.display());
-                                }
-                            });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Subaccount (account')").color(MUTED).size(12.0));
-                        ui.add_enabled_ui(editable, |ui| {
-                            ui.add(egui::DragValue::new(&mut self.subaccount).range(0..=100).speed(1));
-                        });
-                    });
-                    ui.label(
-                        RichText::new(match &lock {
-                            Ok(None) => format!(
-                                "Path {} · Jade variant {}",
-                                wallet_path_string(self.net, self.addr_kind, self.subaccount, None),
-                                self.addr_kind.jade_variant()
-                            ),
-                            // Every timelock uses the same path.
-                            _ => format!(
-                                "Path {}",
-                                wallet_path_string(self.net, self.addr_kind, self.subaccount, Some(Timelock::RelativeBlocks(1)))
-                            ),
-                        })
-                        .color(MUTED)
-                        .size(11.5),
-                    );
-                    if self.addr_kind == AddrKind::Taproot && !timelocked {
-                        ui.label(RichText::new("Taproot signing needs recent Jade firmware.").color(AMBER).size(11.5));
-                    }
-                });
-
-                card(ui, "ESPLORA SERVER", |ui| {
-                    let idx = self.net.index();
-                    let check_cmd_tx = self.cmd_tx.clone();
-                    ui.add_enabled_ui(self.wallet.is_none(), |ui| {
-                        ui.horizontal(|ui| {
-                            let field_width = (ui.available_width() - 92.0).max(80.0);
-                            ui.add(egui::TextEdit::singleline(&mut self.esplora_urls[idx]).desired_width(field_width));
-                            let can_check = !self.busy && !self.esplora_urls[idx].trim().is_empty();
-                            if ui.add_enabled(can_check, egui::Button::new(format!("{} Check", icon::CHECK))).clicked() {
-                                if let Some(tx) = &check_cmd_tx {
-                                    let _ = tx.send(Command::CheckEsplora { url: self.esplora_urls[idx].clone() });
-                                }
-                            }
-                        });
-                    });
-                    if ui.add_enabled(self.wallet.is_none(), egui::Button::new(format!("{} Reset to default server", icon::ARROW_COUNTER_CLOCKWISE)).small()).clicked() {
-                        self.esplora_urls[idx] = self.net.default_esplora().to_string();
-                    }
-                });
-
-                if self.connected {
-                    card(ui, "JADE", |ui| {
-                        egui::Grid::new("jade_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+                        egui::Grid::new("jade_grid").num_columns(2).max_col_width(150.0).spacing([10.0, 5.0]).show(ui, |ui| {
                             ui.label(RichText::new("State").color(MUTED));
                             ui.label(RichText::new(&self.jade_state).strong().color(JADE));
                             ui.end_row();
@@ -1528,65 +1488,119 @@ impl App {
                             ui.end_row();
                         });
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Account xpub").color(MUTED).size(12.0));
-                        let xpub = self.wallet.as_ref().map_or("", |w| w.xpub.as_str());
-                        ui.monospace(RichText::new(xpub).size(10.5));
                         ui.label(RichText::new("Compare the fingerprint with your Jade and backup before trusting addresses from this app.").color(AMBER).size(11.5));
-                        if ui.small_button(format!("{} Copy xpub", icon::COPY)).clicked() {
-                            ui.ctx().copy_text(xpub.to_string());
-                        }
                     });
-                }
-
-                if let Some(spec) = self.wallet.clone() {
-                    card(ui, "WALLET", |ui| {
-                        // Animated balance counter.
-                        self.displayed_balance = ui.ctx().animate_value_with_time(
-                            egui::Id::new("balance_anim"),
-                            self.balance_sat as f32,
-                            0.7,
-                        );
-                        let shown = self.displayed_balance.round().max(0.0) as u64;
-                        ui.label(RichText::new(format_btc(shown)).size(28.0).strong().color(WHITE));
-                        ui.label(RichText::new(format!("BTC  ·  {} sat", self.balance_sat)).color(MUTED).size(12.0));
-                        ui.label(RichText::new(spec.type_label()).color(MUTED).size(12.0));
-                        if let Some(lock) = spec.timelock {
-                            ui.label(RichText::new(format!("{} {}", icon::LOCK_KEY, lock.describe())).color(AMBER).size(12.0));
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Name").color(MUTED).size(12.0));
-                        ui.add(egui::TextEdit::singleline(&mut self.save_name).desired_width(f32::INFINITY));
-                        let is_saved = self.saved.iter().any(|s| s.spec == spec && s.name == self.save_name.trim());
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(!self.busy && !is_saved && !self.demo, egui::Button::new(format!("{} Save wallet", icon::FLOPPY_DISK))).clicked() {
-                                self.send_cmd(Command::SaveWallet { name: self.save_name.clone() });
-                            }
-                            if is_saved {
-                                pill(ui, "saved", JADE);
-                            }
-                        });
-                        ui.add_space(8.0);
-                        if self.syncing {
-                            if ui.add(egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
-                                let _ = self.send_cmd(Command::AbortSync);
-                            }
-                        } else if ui.add_enabled(!self.busy, primary_button(&format!("{} Sync wallet", icon::ARROWS_CLOCKWISE))).clicked() {
-                            let _ = self.send_cmd(Command::Sync);
-                        }
-                    });
-                } else {
-                    card(ui, "GET STARTED", |ui| {
-                        ui.label("Open a saved wallet above, or:");
-                        ui.label("1. Plug in the Jade, or start an emulator.");
-                        ui.label("2. Pick its port or address, and a network.");
-                        ui.label("3. Connect, then enter the PIN on the Jade.");
-                        ui.label("4. Sync, receive, and send.");
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Keys never leave the Jade. This app stores only public keys.").color(MUTED).size(12.0));
-                    });
-                }
+                    card(ui, "CONNECTION", |ui| self.link_picker(ui));
                 });
             });
+    }
+
+    fn network_picker(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ui.horizontal_wrapped(|ui| {
+            for net in Net::ALL {
+                if choice_pill(ui, editable, self.net == net, net.display()) {
+                    self.net = net;
+                }
+            }
+        });
+    }
+
+    /// Settings of a new wallet, step by step in the central area.
+    fn new_wallet_form(&mut self, ui: &mut egui::Ui) {
+        let editable = !self.busy;
+        let lock = self.chosen_timelock();
+        ui.label(RichText::new("Add a new wallet").size(22.0).strong().color(WHITE));
+        ui.label(RichText::new("These settings cannot change once the wallet exists. If unsure, keep the defaults.").color(MUTED));
+        ui.add_space(8.0);
+        card(ui, "1 · NETWORK", |ui| {
+            self.network_picker(ui, editable);
+            ui.label(RichText::new(if self.net.is_mainnet() {
+                "Real bitcoin."
+            } else {
+                "Test coins without value. The Jade shows “testnet” and must allow test networks."
+            }).color(MUTED).size(12.0));
+        });
+        card(ui, "2 · ADDRESS TYPE", |ui| self.kind_picker(ui, editable));
+        card(ui, "3 · TIMELOCK (OPTIONAL)", |ui| self.timelock_picker(ui, editable, &lock));
+        card(ui, "4 · CONNECT THE JADE", |ui| {
+            ui.label("Choose its connection in the right panel, press Connect & unlock Jade, and enter the PIN on the Jade.");
+            ui.label(RichText::new("The Jade sends its public key and the wallet opens. Then give it a name and save it.").color(MUTED).size(12.0));
+        });
+        card(ui, "", |ui| {
+            ui.collapsing("Advanced: subaccount and server", |ui| {
+                self.subaccount_picker(ui, editable, &lock);
+                ui.add_space(8.0);
+                self.esplora_picker(ui, editable);
+            });
+        });
+    }
+
+    fn kind_picker(&mut self, ui: &mut egui::Ui, editable: bool) {
+        let timelocked = self.lock_mode != LockMode::None;
+        ui.add_enabled_ui(editable && !timelocked, |ui| {
+            egui::ComboBox::from_id_salt("addr_kind")
+                .width(ui.available_width())
+                .selected_text(if timelocked { "Timelocked SegWit (P2WSH)" } else { self.addr_kind.display() })
+                .show_ui(ui, |ui| {
+                    for kind in AddrKind::ALL {
+                        ui.selectable_value(&mut self.addr_kind, kind, kind.display());
+                    }
+                });
+        });
+        ui.label(RichText::new(if timelocked {
+            "Fixed, because the wallet has a timelock."
+        } else {
+            "Native SegWit suits most people. Choose another type only to match an existing wallet."
+        }).color(MUTED).size(12.0));
+        if self.addr_kind == AddrKind::Taproot && !timelocked {
+            ui.label(RichText::new("Taproot signing needs recent Jade firmware.").color(AMBER).size(11.5));
+        }
+    }
+
+    fn subaccount_picker(&mut self, ui: &mut egui::Ui, editable: bool, lock: &Result<Option<Timelock>, String>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Subaccount (account')").color(MUTED).size(12.0));
+            ui.add_enabled_ui(editable, |ui| {
+                ui.add(egui::DragValue::new(&mut self.subaccount).range(0..=100).speed(1));
+            });
+        });
+        ui.label(
+            RichText::new(match lock {
+                Ok(None) => format!(
+                    "Path {} · Jade variant {}",
+                    wallet_path_string(self.net, self.addr_kind, self.subaccount, None),
+                    self.addr_kind.jade_variant()
+                ),
+                // Every timelock uses the same path.
+                _ => format!(
+                    "Path {}",
+                    wallet_path_string(self.net, self.addr_kind, self.subaccount, Some(Timelock::RelativeBlocks(1)))
+                ),
+            })
+            .color(MUTED)
+            .size(11.5),
+        );
+    }
+
+    fn esplora_picker(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ui.label(RichText::new("Esplora server").color(MUTED).size(12.0));
+        let idx = self.net.index();
+        let check_cmd_tx = self.cmd_tx.clone();
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                let field_width = (ui.available_width() - 92.0).max(80.0);
+                ui.add(egui::TextEdit::singleline(&mut self.esplora_urls[idx]).desired_width(field_width));
+                let can_check = !self.busy && !self.esplora_urls[idx].trim().is_empty();
+                if ui.add_enabled(can_check, egui::Button::new(format!("{} Check", icon::CHECK))).clicked() {
+                    if let Some(tx) = &check_cmd_tx {
+                        let _ = tx.send(Command::CheckEsplora { url: self.esplora_urls[idx].clone() });
+                    }
+                }
+            });
+        });
+        if ui.add_enabled(editable, egui::Button::new(format!("{} Reset to default server", icon::ARROW_COUNTER_CLOCKWISE)).small()).clicked() {
+            self.esplora_urls[idx] = self.net.default_esplora().to_string();
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -1617,81 +1631,142 @@ impl App {
 
 
 impl App {
+    /// What the app does and how to start, while no wallet is open.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("How this wallet works").size(22.0).strong().color(WHITE));
+        ui.label(RichText::new("The Jade holds your keys. This app shows the wallet and prepares payments.").color(MUTED));
+        ui.add_space(8.0);
+        for (symbol, title, text) in [
+            (icon::KEY, "The Jade keeps the keys", "Private keys never leave the Jade. This app only gets public keys, so it can see your coins but cannot spend them."),
+            (icon::EYE, "The app watches the coins", "It asks an Esplora server for your balance and transactions. A saved wallet works for this without the Jade."),
+            (icon::PAPER_PLANE_TILT, "You approve on the Jade", "To pay, the app prepares the transaction, you check and sign it on the Jade, and then the app broadcasts it."),
+        ] {
+            card(ui, "", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(symbol).size(28.0).color(JADE));
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(title).size(16.0).strong().color(WHITE));
+                        ui.label(RichText::new(text).color(MUTED));
+                    });
+                });
+            });
+        }
+        card(ui, "START HERE", |ui| {
+            ui.label(if self.saved.is_empty() {
+                "Add your first wallet. You need the Jade for this."
+            } else {
+                "Open a saved wallet in the left panel, or add a new one with the Jade."
+            });
+            ui.add_space(4.0);
+            if ui.add_enabled(!self.busy, primary_button(&format!("{} Add new wallet", icon::PLUS))).clicked() {
+                self.toggle_new_wallet();
+            }
+        });
+    }
+
+    /// Settings and public key of the open wallet.
+    fn details_card(&mut self, ui: &mut egui::Ui) {
+        let Some(spec) = self.wallet.clone() else { return };
+        card(ui, "WALLET DETAILS", |ui| {
+            egui::Grid::new("wallet_grid").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                let mut row = |name: &str, value: RichText| {
+                    ui.label(RichText::new(name).color(MUTED));
+                    ui.label(value);
+                    ui.end_row();
+                };
+                row("Network", RichText::new(spec.net.display()));
+                row("Address type", RichText::new(spec.type_label()));
+                let lock_color = if spec.timelock.is_some() { AMBER } else { WHITE };
+                row("Timelock", RichText::new(timelock_text(&spec)).color(lock_color));
+                row("Fingerprint", RichText::new(&spec.fingerprint).monospace());
+                row("Path", RichText::new(wallet_path_string(spec.net, spec.kind, spec.account, spec.timelock)).monospace());
+                row("Server", RichText::new(self.esplora_url()));
+            });
+            ui.add_space(6.0);
+            // Stored with the wallet, so it needs no Jade.
+            ui.label(RichText::new("Account xpub").color(MUTED));
+            ui.monospace(RichText::new(&spec.xpub).size(11.0));
+            if ui.button(format!("{} Copy xpub", icon::COPY)).clicked() {
+                ui.ctx().copy_text(spec.xpub.clone());
+            }
+            // An unsaved wallet has this in the left panel instead.
+            if self.is_saved() {
+                ui.add_space(6.0);
+                self.save_row(ui);
+            }
+        });
+    }
+
     fn overview_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(spec) = self.wallet.clone() else {
+            if self.adding {
+                self.new_wallet_form(ui);
+            } else {
+                self.welcome(ui);
+            }
+            return;
+        };
         card(ui, "BALANCE", |ui| {
+            // Animated balance counter.
+            self.displayed_balance = ui.ctx().animate_value_with_time(egui::Id::new("balance_anim"), self.balance_sat as f32, 0.7);
+            // f32 is not exact for large amounts: end on the real balance.
+            let shown = if self.displayed_balance == self.balance_sat as f32 { self.balance_sat } else { self.displayed_balance.round().max(0.0) as u64 };
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(format!("{} BTC", format_btc(self.balance_sat))).size(32.0).strong().color(WHITE));
-                    ui.label(RichText::new(format!("{} sat · {}", self.balance_sat, if self.wallet.is_some() { self.net.display() } else { "no wallet open" })).color(MUTED));
+                    ui.label(RichText::new(format!("{} BTC", format_btc(shown))).size(32.0).strong().color(WHITE));
+                    ui.label(RichText::new(format!("{} sat · {}", self.balance_sat, self.net.display())).color(MUTED));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.syncing {
-                        if ui.add_enabled(self.wallet.is_some(), egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
+                        if ui.add(egui::Button::new(RichText::new(format!("{} Abort sync", icon::STOP)).color(RED))).clicked() {
                             let _ = self.send_cmd(Command::AbortSync);
                         }
-                    } else if ui.add_enabled(self.wallet.is_some() && !self.busy, primary_button(&format!("{} Sync", icon::ARROWS_CLOCKWISE))).clicked() {
+                    } else if ui.add_enabled(!self.busy, primary_button(&format!("{} Sync", icon::ARROWS_CLOCKWISE))).clicked() {
                         let _ = self.send_cmd(Command::Sync);
                     }
                 });
             });
-            if self.wallet.is_some() {
-                self.spendable_summary(ui);
-            }
-        });
-        card(ui, "QUICK ACTIONS", |ui| {
-            ui.horizontal(|ui| {
-                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Receive", icon::ARROW_DOWN))).clicked() {
-                    self.switch_tab(ui.ctx(), Tab::Receive);
-                }
-                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Send", icon::PAPER_PLANE_TILT))).clicked() {
-                    self.switch_tab(ui.ctx(), Tab::Send);
-                }
-                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Coins", icon::COINS))).clicked() {
-                    self.switch_tab(ui.ctx(), Tab::Coins);
-                }
-                if ui.add_enabled(self.wallet.is_some(), egui::Button::new(format!("{} Transactions", icon::LIST_BULLETS))).clicked() {
-                    self.switch_tab(ui.ctx(), Tab::Transactions);
-                }
-            });
+            self.spendable_summary(ui);
             if !self.connected {
-                ui.add_space(6.0);
-                ui.label(RichText::new(if self.wallet.is_some() {
-                    "Watch-only: connect the Jade in the left panel to verify addresses and sign."
-                } else {
-                    "Open a saved wallet or connect the Jade in the left panel."
-                }).color(AMBER));
+                ui.label(RichText::new("Watch-only: connect the Jade in the right panel to verify addresses and sign.").color(AMBER).size(12.0));
             }
         });
-        if self.wallet.is_some() {
+        // The recovery phrase alone cannot restore a timelocked wallet.
+        if spec.timelock.is_some() {
             self.backup_card(ui);
-            card(ui, "LATEST ACTIVITY", |ui| {
-                if self.txs.is_empty() {
-                    ui.label(RichText::new("No transactions yet. Sync the wallet.").color(MUTED));
-                } else {
-                    let net = self.net;
-                    for (txid, net_sat, height, fee, time) in self.txs.iter().take(5) {
-                        ui.horizontal(|ui| {
-                            ui.monospace(short_txid(txid));
-                            ui.hyperlink_to(
-                                format!("{} Explorer", icon::ARROW_UP_RIGHT),
-                                net.explorer_tx_url(txid),
-                            )
-                            .on_hover_text("Open in mempool.space explorer");
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(height.map(|h| format!("block {h}")).unwrap_or_else(|| "unconfirmed".into())).color(MUTED).size(12.0));
-                                if let Some(t) = time {
-                                    ui.label(RichText::new(format_unix_time(*t)).color(MUTED).size(12.0));
-                                }
-                                if let Some(f) = fee {
-                                    ui.label(RichText::new(format!("fee {f} sat")).color(MUTED).size(12.0));
-                                }
-                                let (txt, col) = if *net_sat >= 0 { (format!("+{net_sat} sat"), JADE) } else { (format!("{net_sat} sat"), RED) };
-                                ui.label(RichText::new(txt).color(col));
-                            });
+        }
+        card(ui, "LATEST ACTIVITY", |ui| {
+            if self.txs.is_empty() {
+                ui.label(RichText::new("No transactions yet. Sync the wallet.").color(MUTED));
+            } else {
+                let net = self.net;
+                for (txid, net_sat, height, fee, time) in self.txs.iter().take(5) {
+                    ui.horizontal(|ui| {
+                        ui.monospace(short_txid(txid));
+                        ui.hyperlink_to(
+                            format!("{} Explorer", icon::ARROW_UP_RIGHT),
+                            net.explorer_tx_url(txid),
+                        )
+                        .on_hover_text("Open in mempool.space explorer");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(height.map(|h| format!("block {h}")).unwrap_or_else(|| "unconfirmed".into())).color(MUTED).size(12.0));
+                            if let Some(t) = time {
+                                ui.label(RichText::new(format_unix_time(*t)).color(MUTED).size(12.0));
+                            }
+                            if let Some(f) = fee {
+                                ui.label(RichText::new(format!("fee {f} sat")).color(MUTED).size(12.0));
+                            }
+                            let (txt, col) = if *net_sat >= 0 { (format!("+{net_sat} sat"), JADE) } else { (format!("{net_sat} sat"), RED) };
+                            ui.label(RichText::new(txt).color(col));
                         });
-                    }
+                    });
                 }
-            });
+            }
+        });
+        self.details_card(ui);
+        if spec.timelock.is_none() {
+            self.backup_card(ui);
         }
     }
 
@@ -2073,120 +2148,160 @@ impl App {
         });
     }
 
-    /// The lock of the open wallet, or the choice in the form.
+    /// The timelock chosen in the new wallet form.
     fn chosen_timelock(&self) -> Result<Option<Timelock>, String> {
-        match &self.wallet {
-            Some(w) => Ok(w.timelock),
-            None => self.lock_mode.parse(&self.lock_text).map_err(|e| format!("{e:#}")),
-        }
+        self.lock_mode.parse(&self.lock_text).map_err(|e| format!("{e:#}"))
     }
 
-    /// Connect, disconnect or close. Stays visible below the scrolling cards.
-    fn connect_bar(&mut self, ui: &mut egui::Ui, lock: &Result<Option<Timelock>, String>) {
-        egui::TopBottomPanel::bottom("connect_bar")
-            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin { top: 10.0, ..Default::default() }))
-            .show_inside(ui, |ui| {
-                if !self.connected {
-                    let device = self.device();
-                    let can = !self.busy && device.is_some() && lock.is_ok();
-                    if lock.is_err() {
-                        ui.label(RichText::new("Complete the timelock, or turn it off.").color(AMBER).size(11.5));
-                    }
-                    if ui.add_enabled(can, primary_button(&format!("{} Connect & unlock Jade", icon::PLUG))).clicked() {
-                        if let (Some(device), Ok(timelock)) = (device, lock) {
-                            // The Jade only accepts native SegWit scripts with a timelock.
-                            let kind = if timelock.is_some() { AddrKind::NativeSegwit } else { self.addr_kind };
-                            self.send_cmd(Command::Connect {
-                                device,
-                                net: self.net,
-                                esplora_url: self.esplora_url().to_string(),
-                                kind,
-                                account: self.subaccount,
-                                timelock: *timelock,
-                            });
-                        }
-                    }
-                }
-                if self.wallet.is_some() {
-                    let label = if self.connected { "Disconnect" } else { "Close wallet" };
-                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{} {label}", icon::SIGN_OUT)).color(RED))).clicked() {
-                        self.send_cmd(Command::Disconnect);
-                        self.wallet_closed();
-                    }
-                }
-            });
+    fn close_wallet(&mut self) {
+        self.send_cmd(Command::Disconnect);
+        self.wallet_closed();
     }
 
-    /// Timelock choice for a new wallet, or the lock of the open one.
-    fn timelock_card(&mut self, ui: &mut egui::Ui, editable: bool, lock: &Result<Option<Timelock>, String>) {
-        if let Some(w) = &self.wallet {
-            let (text, color) = match w.timelock {
-                Some(lock) => (format!("{} {}", icon::LOCK_KEY, lock.describe()), AMBER),
-                None => ("Off. Confirmed coins can be spent at any time.".to_string(), MUTED),
-            };
-            card(ui, "TIMELOCK", |ui| {
-                ui.label(RichText::new(text).color(color).size(12.0));
-            });
-            return;
-        }
-        card(ui, "TIMELOCK (OPTIONAL)", |ui| {
-            let before = self.lock_mode;
-            ui.horizontal(|ui| {
-                if choice_pill(ui, editable, before == LockMode::None, "Off") {
-                    self.lock_mode = LockMode::None;
-                }
-                if choice_pill(ui, editable, before.is_absolute(), "Absolute") && !before.is_absolute() {
-                    self.lock_mode = LockMode::AbsoluteHeight;
-                }
-                if choice_pill(ui, editable, before.is_relative(), "Relative") && !before.is_relative() {
-                    self.lock_mode = LockMode::RelativeBlocks;
-                }
-            });
-            ui.add_space(4.0);
-            let (about, units) = match self.lock_mode {
-                LockMode::None => {
-                    ui.label(RichText::new("A normal wallet: confirmed coins can be spent at any time.").color(MUTED).size(12.0));
-                    return;
-                }
-                LockMode::AbsoluteHeight | LockMode::AbsoluteTime => (
-                    "All coins open at the same block or date.",
-                    [(LockMode::AbsoluteHeight, "Block height"), (LockMode::AbsoluteTime, "Date or epoch")],
-                ),
-                LockMode::RelativeBlocks | LockMode::RelativeTime => (
-                    "Each coin opens some time after it confirms.",
-                    [(LockMode::RelativeBlocks, "Blocks"), (LockMode::RelativeTime, "Duration")],
-                ),
-            };
-            ui.label(RichText::new(about).color(MUTED).size(12.0));
-            ui.add_space(4.0);
-            ui.add_enabled_ui(editable, |ui| {
-                ui.horizontal(|ui| {
-                    for (mode, label) in units {
-                        ui.radio_value(&mut self.lock_mode, mode, label);
-                    }
-                });
-                if self.lock_mode != before {
-                    self.lock_text.clear();
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.lock_text).hint_text(self.lock_mode.hint()).desired_width(f32::INFINITY));
-            });
-            match lock {
-                Ok(Some(lock)) => {
-                    ui.label(RichText::new(format!("{} Coins: {}.", icon::LOCK_KEY, lock.describe())).color(AMBER).size(12.0));
-                    ui.label(RichText::new("Nobody can undo or shorten the lock of coins sent to this wallet. The Jade asks you to confirm its descriptor.").color(AMBER).size(11.5));
-                }
-                Err(e) if !self.lock_text.trim().is_empty() => {
-                    ui.label(RichText::new(e).color(RED).size(11.5));
-                }
-                _ => {}
+    /// Open or close the new wallet form.
+    fn toggle_new_wallet(&mut self) {
+        self.adding = !self.adding;
+        // Never start from a timelock left over from an earlier wallet.
+        self.lock_mode = LockMode::None;
+        self.lock_text.clear();
+    }
+
+    /// Whether the open wallet is in the saved list, under any name.
+    fn is_saved(&self) -> bool {
+        self.wallet.as_ref().is_some_and(|w| self.saved.iter().any(|s| s.spec == *w))
+    }
+
+    /// Name field and save button of the open wallet.
+    fn save_row(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Name").color(MUTED).size(12.0));
+        ui.add(egui::TextEdit::singleline(&mut self.save_name).desired_width(f32::INFINITY));
+        let same = self.saved.iter().any(|s| Some(&s.spec) == self.wallet.as_ref() && s.name == self.save_name.trim());
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.busy && !same && !self.demo, egui::Button::new(format!("{} Save wallet", icon::FLOPPY_DISK))).clicked() {
+                self.send_cmd(Command::SaveWallet { name: self.save_name.clone() });
+            }
+            if same {
+                pill(ui, "saved", JADE);
             }
         });
     }
 
+    /// Connect to the chosen device: with the open wallet, or to create one
+    /// from the settings in the form.
+    fn connect(&self, timelock: Option<Timelock>) {
+        let Some(device) = self.device() else { return };
+        // The Jade only accepts native SegWit scripts with a timelock.
+        let kind = if timelock.is_some() { AddrKind::NativeSegwit } else { self.addr_kind };
+        self.send_cmd(Command::Connect {
+            device,
+            net: self.net,
+            esplora_url: self.esplora_url().to_string(),
+            kind,
+            account: self.subaccount,
+            timelock,
+        });
+    }
+
+    /// Connect, disconnect or close. Stays visible below the scrolling cards.
+    fn connect_bar(&mut self, ui: &mut egui::Ui) {
+        egui::TopBottomPanel::bottom("connect_bar")
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(egui::Margin { top: 10.0, ..Default::default() }))
+            .show_inside(ui, |ui| {
+                if self.wallet.is_none() && !self.adding {
+                    // Never create a wallet from settings that are not shown.
+                    ui.label(RichText::new("Open a saved wallet or add a new one to connect the Jade.").color(MUTED).size(12.0));
+                    return;
+                }
+                if !self.connected {
+                    let lock = match &self.wallet {
+                        Some(w) => Ok(w.timelock),
+                        None => self.chosen_timelock(),
+                    };
+                    if lock.is_err() {
+                        ui.label(RichText::new("Complete the timelock, or turn it off.").color(AMBER).size(11.5));
+                    }
+                    let can = !self.busy && self.device().is_some() && lock.is_ok();
+                    if ui.add_enabled(can, primary_button(&format!("{} Connect & unlock Jade", icon::PLUG))).clicked() {
+                        if let Ok(timelock) = lock {
+                            self.connect(timelock);
+                        }
+                    }
+                }
+                if self.connected
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{} Disconnect", icon::SIGN_OUT)).color(RED)))
+                        .on_hover_text("Also closes the wallet")
+                        .clicked()
+                {
+                    self.close_wallet();
+                }
+            });
+    }
+
+    /// Timelock choice for a new wallet.
+    fn timelock_picker(&mut self, ui: &mut egui::Ui, editable: bool, lock: &Result<Option<Timelock>, String>) {
+        let before = self.lock_mode;
+        ui.horizontal(|ui| {
+            if choice_pill(ui, editable, before == LockMode::None, "Off") {
+                self.lock_mode = LockMode::None;
+            }
+            if choice_pill(ui, editable, before.is_absolute(), "Absolute") && !before.is_absolute() {
+                self.lock_mode = LockMode::AbsoluteHeight;
+            }
+            if choice_pill(ui, editable, before.is_relative(), "Relative") && !before.is_relative() {
+                self.lock_mode = LockMode::RelativeBlocks;
+            }
+        });
+        ui.add_space(4.0);
+        let (about, units) = match self.lock_mode {
+            LockMode::None => {
+                ui.label(RichText::new("A normal wallet: confirmed coins can be spent at any time.").color(MUTED).size(12.0));
+                return;
+            }
+            LockMode::AbsoluteHeight | LockMode::AbsoluteTime => (
+                "All coins open at the same block or date.",
+                [(LockMode::AbsoluteHeight, "Block height"), (LockMode::AbsoluteTime, "Date or epoch")],
+            ),
+            LockMode::RelativeBlocks | LockMode::RelativeTime => (
+                "Each coin opens some time after it confirms.",
+                [(LockMode::RelativeBlocks, "Blocks"), (LockMode::RelativeTime, "Duration")],
+            ),
+        };
+        ui.label(RichText::new(about).color(MUTED).size(12.0));
+        ui.add_space(4.0);
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal(|ui| {
+                for (mode, label) in units {
+                    ui.radio_value(&mut self.lock_mode, mode, label);
+                }
+            });
+            if self.lock_mode != before {
+                self.lock_text.clear();
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.lock_text).hint_text(self.lock_mode.hint()).desired_width(f32::INFINITY));
+        });
+        match lock {
+            Ok(Some(lock)) => {
+                ui.label(RichText::new(format!("{} Coins: {}.", icon::LOCK_KEY, lock.describe())).color(AMBER).size(12.0));
+                ui.label(RichText::new("Nobody can undo or shorten the lock of coins sent to this wallet. The Jade asks you to confirm its descriptor.").color(AMBER).size(11.5));
+            }
+            Err(e) if !self.lock_text.trim().is_empty() => {
+                ui.label(RichText::new(e).color(RED).size(11.5));
+            }
+            _ => {}
+        }
+    }
+
     fn saved_card(&mut self, ui: &mut egui::Ui) {
+        if self.wallet.is_some() && !self.is_saved() {
+            card(ui, "OPEN WALLET · NOT SAVED", |ui| {
+                ui.label(RichText::new("Save it to open it later without the Jade.").color(AMBER).size(12.0));
+                self.save_row(ui);
+            });
+        }
         card(ui, "SAVED WALLETS", |ui| {
             if self.saved.is_empty() {
-                ui.label(RichText::new("None yet. Connect the Jade, then save the wallet.").color(MUTED).size(12.0));
+                ui.label(RichText::new("None yet. Add a new wallet, then save it.").color(MUTED).size(12.0));
             }
             let can_open = self.wallet.is_none() && !self.busy;
             let time = now(ui.ctx());
@@ -2220,11 +2335,31 @@ impl App {
                         });
                     });
                 });
-                let mut info = format!("{} · {}", saved.spec.net.display(), saved.spec.type_label());
-                if let Some(lock) = saved.spec.timelock {
-                    info.push_str(&format!("\n{} {}", icon::LOCK_KEY, lock.describe()));
-                }
+                let lock_icon = if saved.spec.timelock.is_some() { icon::LOCK_KEY } else { icon::LOCK_KEY_OPEN };
+                let info = format!(
+                    "{} · {}\n{} {}\n{lock_icon} {}",
+                    saved.spec.net.display(),
+                    saved.spec.type_label(),
+                    icon::FINGERPRINT,
+                    saved.spec.fingerprint,
+                    timelock_text(&saved.spec)
+                );
                 ui.label(RichText::new(info).color(MUTED).size(11.5));
+            }
+            ui.add_space(6.0);
+            if self.wallet.is_some() {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{} Close wallet", icon::SIGN_OUT)).color(RED)))
+                    .on_hover_text("Close it to open or add another one. Also disconnects the Jade.")
+                    .clicked()
+                {
+                    self.close_wallet();
+                }
+            } else {
+                let label = if self.adding { format!("{} Cancel new wallet", icon::X) } else { format!("{} Add new wallet", icon::PLUS) };
+                if ui.add_enabled(!self.busy, egui::Button::new(label)).clicked() {
+                    self.toggle_new_wallet();
+                }
             }
             ui.collapsing("Restore from a backup", |ui| {
                 ui.add(
@@ -2233,7 +2368,8 @@ impl App {
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 );
-                ui.label(RichText::new(format!("A bare descriptor is restored on {}.", self.net.display())).color(MUTED).size(11.5));
+                ui.label(RichText::new("A backup file names its network. For a bare descriptor, pick it here.").color(MUTED).size(11.5));
+                self.network_picker(ui, can_open);
                 let can = !self.busy && !self.demo && !self.import_text.trim().is_empty();
                 if ui.add_enabled(can, egui::Button::new(format!("{} Restore", icon::DOWNLOAD_SIMPLE))).clicked() {
                     command = Some(Command::ImportBackup { input: self.import_text.clone(), net: self.net });
@@ -2383,6 +2519,7 @@ impl eframe::App for App {
         }
         self.header(ctx);
         self.sidebar(ctx);
+        self.jade_panel(ctx);
         self.log_panel(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(16.0)))
@@ -2415,8 +2552,8 @@ impl Drop for App {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 800.0])
-            .with_min_inner_size([900.0, 620.0])
+            .with_inner_size([1360.0, 800.0])
+            .with_min_inner_size([1190.0, 620.0])
             .with_title(format!("Jade Wallet {VERSION}")),
         ..Default::default()
     };

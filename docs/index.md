@@ -58,7 +58,7 @@ jade-wallet --tcp
 See [Install](install.md) for the system packages you need, and the
 [wallet guide](wallet.md) for networks, address types and security.
 
-Version 0.1.0 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
+Version 0.1.1 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
 [github.com/valerio-vaccaro/JadeW](https://github.com/valerio-vaccaro/JadeW).
 License: MIT. See [LICENSE](https://github.com/valerio-vaccaro/JadeW/blob/main/LICENSE)
 in the repository.

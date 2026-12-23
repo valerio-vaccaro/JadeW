@@ -6,6 +6,33 @@ title: Changelog
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-23
+
+### Added
+
+- The wallet details, the saved wallets list and the log message after saving
+  show the master fingerprint and the timelock, or that there is none.
+- **Add new wallet** button in the saved wallets card. It opens a step by
+  step form with the network, address type and timelock. The subaccount and
+  Esplora server are under **Advanced**.
+- Without an open wallet, the Overview tab explains how the wallet works.
+
+### Changed
+
+- The Jade status, connection settings and connect button are in a new right
+  panel. The left panel is only for choosing a wallet.
+- The Overview tab has all details of the open wallet. The quick actions,
+  which repeated the tabs, are gone.
+- The account xpub and **Copy xpub** are in the new wallet details card on
+  the Overview tab, so they also work for a saved wallet without a Jade.
+- To connect a Jade, first open a saved wallet or the new wallet form.
+- The window opens at 1360 × 800 and its minimum size is 1190 × 620.
+
+### Fixed
+
+- A sync no longer fails on the first timeout of the Esplora server. It tries
+  again up to two times, with fewer parallel requests.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added
@@ -50,5 +77,6 @@ First release.
   outputs, and broadcast.
 - Demo mode with sample data (`--demo`).
 
+[0.1.1]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.1
 [0.1.0]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.0
 [0.0.1]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.0.1

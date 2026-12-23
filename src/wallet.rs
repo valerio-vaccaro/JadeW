@@ -489,6 +489,42 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Parallel requests in each attempt to sync.
+const SYNC_PARALLEL: [usize; 3] = [20, 5, 2];
+
+/// Run `fetch` with the number of parallel requests to use. The Esplora
+/// client never retries a timeout, so one stalled request ends the whole
+/// sync. Public servers stall requests that come too fast: try again with
+/// fewer at a time. Other errors, such as an HTTP status, are final.
+fn fetch_with_retry<T>(
+    cancelled: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(String),
+    mut fetch: impl FnMut(usize) -> std::result::Result<T, Box<esplora_client::Error>>,
+) -> Result<T> {
+    let mut next = SYNC_PARALLEL.iter().skip(1);
+    let mut parallel = SYNC_PARALLEL[0];
+    loop {
+        let error = match fetch(parallel) {
+            Ok(update) => return Ok(update),
+            Err(e) => e,
+        };
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("sync cancelled");
+        }
+        if !matches!(*error, esplora_client::Error::Minreq(_)) {
+            return Err(error.into());
+        }
+        let Some(&fewer) = next.next() else {
+            return Err(anyhow::Error::from(error).context(format!(
+                "no reply after {} attempts, try again later or use another server",
+                SYNC_PARALLEL.len()
+            )));
+        };
+        parallel = fewer;
+        progress(format!("Connection problem ({error}). Trying again with {parallel} parallel requests…"));
+    }
+}
+
 /// The parts of an Esplora `/block/:hash` reply that timelocks need.
 #[derive(serde::Deserialize)]
 struct BlockInfo {
@@ -656,8 +692,9 @@ impl AppWallet {
         // batch takes as long as its slowest request. 20 keeps the
         // number of sequential batches low (a first sync checks about
         // 40 scripts per branch: 2 batches instead of 8 at 5) without
-        // changing the total number of requests to the server.
-        const PARALLEL: usize = 20;
+        // changing the total number of requests to the server. Retries
+        // after a connection problem use fewer, see `fetch_with_retry`.
+        const PARALLEL: usize = SYNC_PARALLEL[0];
         const STOP_GAP: usize = 20;
         let ext_before = self.revealed_count(KeychainKind::External);
         let int_before = self.revealed_count(KeychainKind::Internal);
@@ -669,10 +706,10 @@ impl AppWallet {
                 ext_before + STOP_GAP as u32,
                 int_before + STOP_GAP as u32
             ));
-            let request = self.wallet.start_full_scan().build();
-            let update = client
-                .full_scan(request, STOP_GAP, PARALLEL)
-                .context("Esplora full scan failed")?;
+            let update = fetch_with_retry(cancelled, progress, |parallel| {
+                client.full_scan(self.wallet.start_full_scan().build(), STOP_GAP, parallel)
+            })
+            .context("Esplora full scan failed")?;
             if cancelled.load(Ordering::SeqCst) {
                 bail!("sync cancelled");
             }
@@ -684,8 +721,10 @@ impl AppWallet {
             progress(format!(
                 "Syncing revealed addresses only: external 0..{ext_before}, change 0..{int_before} ({PARALLEL} parallel requests)…"
             ));
-            let request = self.wallet.start_sync_with_revealed_spks().build();
-            let update = client.sync(request, PARALLEL).context("Esplora sync failed")?;
+            let update = fetch_with_retry(cancelled, progress, |parallel| {
+                client.sync(self.wallet.start_sync_with_revealed_spks().build(), parallel)
+            })
+            .context("Esplora sync failed")?;
             if cancelled.load(Ordering::SeqCst) {
                 bail!("sync cancelled");
             }
@@ -1248,6 +1287,46 @@ mod tests {
         // the server, not the cancel flag. We do not assert success here
         // because tests must not depend on the network.
         let _ = &mut w;
+    }
+
+    #[test]
+    fn sync_retries_timeouts_with_fewer_requests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // A refused connection is the same kind of error as a timeout.
+        let timeout = || {
+            let client = esplora_client::Builder::new("http://127.0.0.1:1").timeout(5).build_blocking();
+            Box::new(client.get_height().unwrap_err())
+        };
+        let run = |cancelled: &AtomicBool, reply: &mut dyn FnMut(usize) -> std::result::Result<u8, Box<esplora_client::Error>>| {
+            let mut tried = Vec::new();
+            let result = fetch_with_retry(cancelled, &mut |_| {}, |n| {
+                tried.push(n);
+                reply(n)
+            });
+            (result, tried)
+        };
+        let go = AtomicBool::new(false);
+
+        let (result, tried) = run(&go, &mut |n| if n > 5 { Err(timeout()) } else { Ok(7) });
+        assert_eq!((result.unwrap(), tried), (7, vec![20, 5]));
+
+        let (result, tried) = run(&go, &mut |_| Err(timeout()));
+        assert!(format!("{:#}", result.unwrap_err()).contains("after 3 attempts"));
+        assert_eq!(tried, SYNC_PARALLEL);
+
+        // Not a connection problem: no retry.
+        let (result, tried) = run(&go, &mut |_| Err(Box::new(esplora_client::Error::HttpResponse { status: 400, message: String::new() })));
+        assert!(result.is_err());
+        assert_eq!(tried, [20]);
+
+        // Aborted while waiting: no retry.
+        let stop = AtomicBool::new(false);
+        let (result, tried) = run(&stop, &mut |_| {
+            stop.store(true, Ordering::SeqCst);
+            Err(timeout())
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(tried, [20]);
     }
 
     #[test]

@@ -3,7 +3,7 @@ layout: page
 title: Install
 ---
 
-Current version: 0.1.0.
+Current version: 0.1.1.
 
 ## Download a binary
 
@@ -95,7 +95,7 @@ Useful variations:
 
 ## Install from crates.io
 
-Once version 0.1.0 is published on crates.io, this is enough:
+Once version 0.1.1 is published on crates.io, this is enough:
 
 ```sh
 cargo install jade-wallet --locked
@@ -108,9 +108,12 @@ cargo install jade-wallet --locked
 | `--tcp` | Select the emulator connection, at `localhost:30121` |
 | `--tcp=host:port` | Select the emulator connection at another address |
 | `--demo` | Show sample data, without a Jade |
+| `--demo --no-wallet` | Demo mode without an open wallet |
+| `--demo --new-wallet` | Demo mode with the new wallet form open |
 | `--tab=name` | With `--demo`, the first tab: `overview`, `receive`, `send`, `coins` or `transactions` |
 
-`--tcp` only fills in the form. You still press **Connect & unlock Jade**.
+`--tcp` only fills in the form. You still open or add a wallet and press
+**Connect & unlock Jade**.
 
 ## Data files
 

@@ -78,7 +78,7 @@ cargo run --release -- --tcp                    # localhost:30121
 cargo run --release -- --tcp=192.168.1.20:30121
 ```
 
-You can also choose "Emulator (TCP)" in the left panel. This is for testing
+You can also choose "Emulator (TCP)" in the right panel. This is for testing
 only: an emulator has no secure hardware and the TCP link is not encrypted.
 
 ## Networks
@@ -94,8 +94,7 @@ Jade firmware only knows mainnet and testnet, so testnet v3, testnet v4 and
 signet all use Jade `testnet`. They share testnet keys and `tb1` addresses.
 BDK and the Esplora server keep the three chains apart, and each one gets
 its own wallet file. The Jade must allow test networks for the last three.
-You can edit the Esplora server per network in the left panel. Disconnect
-before you change network.
+You can edit the Esplora server per network under **Add new wallet**, **Advanced**.
 
 ## Screenshots
 
@@ -105,6 +104,7 @@ Demo mode with sample Signet data, also handy for UI work without a Jade:
 cargo run -- --demo --tab=send
 ```
 
+- [First start](docs/screenshots/welcome.png)
 - [Connect over USB](docs/screenshots/connect-serial.png)
 - [Connect to an emulator](docs/screenshots/connect-tcp.png)
 - [Connected to an emulated Jade](docs/screenshots/emulator.png)
@@ -184,8 +184,8 @@ Still true by design:
 
 ## Interface
 
-The window has a header with a live connection pill, a left panel for the
-connection, network and Jade and wallet cards, and tabs for Overview, Receive,
+The window has a header with a live connection pill, a left panel for
+the wallets, a right panel for the Jade status and connection, and tabs for Overview, Receive,
 Send, Coins and Transactions. The log sits at the bottom. Small animations show
 the app is alive: a breathing Jade logo, a pulsing status dot, a shimmer
 bar while work runs, tab changes that fade and rise, and a balance counter

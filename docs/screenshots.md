@@ -5,17 +5,21 @@ title: Screenshots
 
 The [interface page](interface.md) explains every control.
 
-## Connect over USB
+## First start
 
-![Disconnected window with the USB serial settings](screenshots/connect-serial.png)
+![Overview tab without a wallet, explaining how the wallet works](screenshots/welcome.png)
+
+## Add a wallet over USB
+
+![New wallet form with the USB serial settings](screenshots/connect-serial.png)
 
 ## Choose a timelock
 
-![Timelock card with an absolute date](screenshots/timelock.png)
+![New wallet form with a timelock on an absolute date](screenshots/timelock.png)
 
-## Connect to an emulator
+## Add a wallet from an emulator
 
-![Disconnected window with the emulator settings](screenshots/connect-tcp.png)
+![New wallet form with the emulator settings](screenshots/connect-tcp.png)
 
 ## Connected to an emulated Jade
 

@@ -46,12 +46,13 @@ jade-wallet --tcp                        # localhost:30121
 jade-wallet --tcp=192.168.1.20:30121     # another host
 ```
 
-Or choose **Emulator (TCP)** under *Jade connection* in the left panel.
+Or choose **Emulator (TCP)** under *Jade connection* in the right panel.
 
 ![Emulator connection settings](screenshots/connect-tcp.png)
 
 1. Check the address. The default is `localhost:30121`.
-2. Pick a test network, such as Signet.
+2. Press **Add new wallet** in the left panel and pick a test network, such
+   as Signet. Or open a saved wallet.
 3. Press **Connect & unlock Jade** and enter the PIN on the virtual Jade.
 
 Everything after that works as with a USB Jade.
