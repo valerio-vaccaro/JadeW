@@ -23,8 +23,8 @@ The [interface page](interface.md) explains every control.
 
 ## Connected to an emulated Jade
 
-A live session with Jade firmware in QEMU, on Signet, using a public test
-seed. Never send funds to these addresses.
+A live session with Jade firmware in QEMU, on Testnet v3, using a public
+test seed and the default Electrum server. Never send funds to these addresses.
 
 ![Overview tab connected to an emulated Jade](screenshots/emulator.png)
 
