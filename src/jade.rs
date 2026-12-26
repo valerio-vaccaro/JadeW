@@ -213,10 +213,29 @@ fn open_serial(port_name: &str) -> Result<Box<dyn serialport::SerialPort>> {
     Ok(port)
 }
 
-pub fn available_ports() -> Vec<String> {
+/// USB vendor and product ids of Jade devices, as in Blockstream's `jadepy`.
+/// They belong to the USB chip, so other boards with that chip match too.
+const JADE_USB_IDS: [(u16, u16); 6] = [
+    (0x10c4, 0xea60),
+    (0x1a86, 0x55d4),
+    (0x0403, 0x6001),
+    (0x1a86, 0x7523),
+    (0x303a, 0x4001),
+    (0x303a, 0x1001),
+];
+
+fn may_be_jade(port: &serialport::SerialPortType) -> bool {
+    matches!(port, serialport::SerialPortType::UsbPort(usb) if JADE_USB_IDS.contains(&(usb.vid, usb.pid)))
+}
+
+/// Serial ports that may be a Jade, or with `all` every serial port.
+pub fn available_ports(all: bool) -> Vec<String> {
     serialport::available_ports()
-        .map(|ports| ports.into_iter().map(|p| p.port_name).collect())
         .unwrap_or_default()
+        .into_iter()
+        .filter(|p| all || may_be_jade(&p.port_type))
+        .map(|p| p.port_name)
+        .collect()
 }
 
 fn text_map(pairs: Vec<(&str, Value)>) -> Value {
@@ -654,6 +673,20 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_jade_usb_ids_are_listed() {
+        use serialport::{SerialPortType, UsbPortInfo};
+        let usb = |vid, pid| {
+            SerialPortType::UsbPort(UsbPortInfo { vid, pid, serial_number: None, manufacturer: None, product: None })
+        };
+        assert!(may_be_jade(&usb(0x10c4, 0xea60)));
+        assert!(may_be_jade(&usb(0x1a86, 0x55d4)));
+        assert!(!may_be_jade(&usb(0x1a86, 0xea60)), "ids count as a pair");
+        assert!(!may_be_jade(&usb(0x2341, 0x0043)), "an Arduino");
+        assert!(!may_be_jade(&SerialPortType::PciPort));
+        assert!(!may_be_jade(&SerialPortType::Unknown));
+    }
 
     #[test]
     fn cbor_request_roundtrip() {

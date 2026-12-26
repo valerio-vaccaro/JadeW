@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::wallet::{data_dir, home_dir, validate_esplora_url, with_checksum, Net, WalletSpec};
+use crate::server::validate_server_url;
+use crate::wallet::{data_dir, home_dir, with_checksum, Net, WalletSpec};
 
 const FORMAT: &str = "jade-wallet";
 const VERSION: u32 = 1;
@@ -33,8 +34,9 @@ struct Document {
     /// Checked when the document is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_address: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    esplora_url: Option<String>,
+    /// Files from version 0.1 call it `esplora_url`.
+    #[serde(default, alias = "esplora_url", skip_serializing_if = "Option::is_none")]
+    server_url: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -42,7 +44,7 @@ pub struct SavedWallet {
     pub name: String,
     pub spec: WalletSpec,
     /// Only in saved wallets, never in backups.
-    pub esplora_url: Option<String>,
+    pub server_url: Option<String>,
 }
 
 impl SavedWallet {
@@ -58,7 +60,7 @@ impl SavedWallet {
             change_descriptor: with_checksum(&change),
             timelock: self.spec.timelock.map(|l| l.describe()),
             first_address: Some(self.spec.first_address()?),
-            esplora_url: self.esplora_url.clone().filter(|_| with_server),
+            server_url: self.server_url.clone().filter(|_| with_server),
         };
         Ok(serde_json::to_string_pretty(&doc)? + "\n")
     }
@@ -83,7 +85,7 @@ impl SavedWallet {
         Ok(Self {
             name: doc.name,
             spec,
-            esplora_url: doc.esplora_url.filter(|u| validate_esplora_url(u).is_ok()),
+            server_url: doc.server_url.filter(|u| validate_server_url(u).is_ok()),
         })
     }
 }
@@ -178,6 +180,15 @@ impl SavedWallets {
         std::fs::rename(&temp, &path).with_context(|| format!("saving {}", path.display()))
     }
 
+    /// Change the server of every saved copy of a wallet. Returns how many.
+    pub fn set_server(&self, spec: &WalletSpec, url: &str) -> Result<usize> {
+        let copies: Vec<_> = self.list()?.0.into_iter().filter(|w| w.spec == *spec).collect();
+        for wallet in &copies {
+            self.save(&SavedWallet { server_url: Some(url.to_string()), ..wallet.clone() })?;
+        }
+        Ok(copies.len())
+    }
+
     pub fn remove(&self, name: &str) -> Result<()> {
         let path = self.file(name)?;
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
@@ -215,11 +226,11 @@ pub fn import_backup(input: &str, net: Net) -> Result<SavedWallet> {
         bail!("enter a backup file or a descriptor");
     }
     if input.starts_with('{') {
-        return Ok(SavedWallet { esplora_url: None, ..SavedWallet::from_json(input)? });
+        return Ok(SavedWallet { server_url: None, ..SavedWallet::from_json(input)? });
     }
     if input.contains("([") {
         let spec = WalletSpec::from_descriptor(input, net)?;
-        return Ok(SavedWallet { name: spec.default_name(), spec, esplora_url: None });
+        return Ok(SavedWallet { name: spec.default_name(), spec, server_url: None });
     }
     let path = expand_home(input);
     let text = std::fs::read_to_string(&path)
@@ -248,7 +259,7 @@ mod tests {
                 account: 0,
                 timelock,
             },
-            esplora_url: Some("https://example.com/api".into()),
+            server_url: Some("https://example.com/api".into()),
         }
     }
 
@@ -275,6 +286,10 @@ mod tests {
         assert!(store.save(&wallet("daily", Some(Timelock::RelativeBlocks(1)))).is_err());
         assert!(store.save(&wallet("broken", None)).is_err());
         assert!(store.save(&wallet("../evil", None)).is_err());
+        let url = "ssl://example.com:50002";
+        assert_eq!(store.set_server(&b.spec, url).unwrap(), 1);
+        assert_eq!(store.load("daily").unwrap().server_url.as_deref(), Some(url));
+        assert_eq!(store.load(&a.name).unwrap(), a);
         store.remove("daily").unwrap();
         assert!(store.load("daily").is_err());
         #[cfg(unix)]
@@ -284,6 +299,20 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_server_is_saved_and_old_files_keep_theirs() {
+        let electrum = SavedWallet { server_url: Some("ssl://example.com:50002".into()), ..wallet("daily", None) };
+        let text = electrum.to_json(true).unwrap();
+        assert_eq!(SavedWallet::from_json(&text).unwrap(), electrum);
+        let old = wallet("daily", None);
+        let text = old.to_json(true).unwrap().replace("server_url", "esplora_url");
+        assert!(text.contains("esplora_url"));
+        assert_eq!(SavedWallet::from_json(&text).unwrap(), old);
+        // An unsafe server is dropped, so the default is used.
+        let text = text.replace("https://", "http://");
+        assert_eq!(SavedWallet::from_json(&text).unwrap().server_url, None);
     }
 
     #[test]
@@ -297,7 +326,7 @@ mod tests {
         assert!(export_backup(path, &w).is_err(), "must not replace a file");
 
         // The file knows its network. The server URL stays out of backups.
-        let expected = SavedWallet { esplora_url: None, ..w.clone() };
+        let expected = SavedWallet { server_url: None, ..w.clone() };
         assert_eq!(import_backup(path, Net::Signet).unwrap(), expected);
         let text = std::fs::read_to_string(path).unwrap();
         assert!(!text.contains("example.com"));

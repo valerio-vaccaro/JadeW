@@ -4,15 +4,18 @@
 use jade_wallet::jade;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Rounding, Stroke, Vec2};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+use bdk_wallet::bitcoin::OutPoint;
 use bdk_wallet::psbt::PsbtUtils as _;
 use egui_phosphor::regular as icon;
 use jade_wallet::saved::{export_backup, import_backup, SavedWallet, SavedWallets};
 use jade_wallet::timelock::{format_duration, parse_duration, parse_time, CoinStatus, Timelock};
-use jade_wallet::wallet::{esplora_tip_height, fingerprint_of_master_xpub, format_btc, format_unix_time, parse_btc_amount, wallet_path, wallet_path_string, AddrKind, AppWallet, Coin, Net, WalletSpec};
+use jade_wallet::mempush;
+use jade_wallet::server::{default_server, server_tip_height, validate_server_url, Backend};
+use jade_wallet::wallet::{fingerprint_of_master_xpub, format_btc, format_unix_time, parse_btc_amount, wallet_path, wallet_path_string, AddrKind, AppWallet, Coin, CoinChoice, Net, WalletSpec};
 
 // ---------- theme ----------
 
@@ -137,12 +140,17 @@ fn short_txid(txid: &str) -> String {
     }
 }
 
+/// The default URL per backend and network, by their `index`.
+fn default_server_urls() -> [[String; 4]; 2] {
+    Backend::ALL.map(|backend| Net::ALL.map(|net| backend.default_url(net).to_string()))
+}
+
 // ---------- worker ----------
 
 enum Command {
     /// Open the wallet these settings describe, or attach the Jade to the
     /// wallet that is already open (the settings are then ignored).
-    Connect { device: String, net: Net, esplora_url: String, kind: AddrKind, account: u32, timelock: Option<Timelock> },
+    Connect { device: String, net: Net, server_url: String, kind: AddrKind, account: u32, timelock: Option<Timelock> },
     ListSaved,
     /// Open a saved wallet without a Jade.
     OpenSaved { name: String },
@@ -152,12 +160,16 @@ enum Command {
     ImportBackup { input: String, net: Net },
     Sync,
     AbortSync,
-    CheckEsplora { url: String },
+    CheckServer { url: String, net: Net },
+    /// Use another server for the open wallet, also in its saved copies.
+    SetServer { url: String },
     NewAddress,
     VerifyAddress { index: u32 },
     MoreAddresses,
-    BuildAndSign { recipients: Vec<(String, u64)>, fee_sat_vb: f32 },
+    BuildAndSign { recipients: Vec<(String, u64)>, fee_sat_vb: f32, choice: CoinChoice },
     Broadcast,
+    /// Give the signed transaction to mempush.com.
+    BroadcastMempush,
     DiscardSigned,
     Disconnect,
     /// Stop the worker now: cancel any running sync, close the Jade
@@ -171,13 +183,16 @@ enum Event {
     SyncState(bool),
     Connected { state: String, info: jade::JadeDeviceInfo },
     /// A wallet is open, with or without a Jade.
-    Opened { spec: WalletSpec, esplora_url: String },
+    Opened { spec: WalletSpec, server_url: String },
+    ServerSet(String),
     Saved(Vec<SavedWallet>),
     BackupWritten(String),
     Imported,
     Wallet { balance_sat: u64, coins: Vec<Coin>, address: String, address_index: u32, addresses: Vec<(u32, String, bool)>, txs: Vec<(String, i64, Option<u64>, Option<u64>, Option<u64>)> },
-    Signed { txid: String, hex: String, details: String },
+    /// `locked` says when the transaction becomes valid, if it is not yet.
+    Signed { txid: String, hex: String, details: String, locked: Option<String> },
     Broadcasted(String),
+    MempushAccepted(String),
     Error(String),
 }
 
@@ -287,6 +302,24 @@ fn timelock_text(spec: &WalletSpec) -> String {
     spec.timelock.map_or_else(|| "no timelock".to_string(), |lock| lock.describe())
 }
 
+/// Why a transaction that spends these locked coins is not valid yet.
+fn locked_text(coins: &[Coin]) -> Option<String> {
+    let count = coins.len();
+    let latest = coins
+        .iter()
+        .filter_map(|c| match c.status {
+            CoinStatus::Locked { estimate, .. } => Some(estimate),
+            _ => None,
+        })
+        .max();
+    let when = if coins.iter().any(|c| c.status == CoinStatus::AwaitingConfirmation) {
+        "when their locks have started and passed".to_string()
+    } else {
+        release_text(latest?, unix_now())
+    };
+    Some(format!("Not valid yet: it spends {count} locked coin(s). Estimated release: {when}."))
+}
+
 /// Commands on saved wallets and backups.
 fn handle_saved(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) -> anyhow::Result<()> {
     let log = |s: String| {
@@ -294,7 +327,7 @@ fn handle_saved(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) -> anyho
     };
     let open_wallet = |st: &WorkerState, name: String| -> anyhow::Result<SavedWallet> {
         let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
-        Ok(SavedWallet { name, spec: w.spec.clone(), esplora_url: Some(w.esplora_url.clone()) })
+        Ok(SavedWallet { name, spec: w.spec.clone(), server_url: Some(w.server_url.clone()) })
     };
     match cmd {
         Command::SaveWallet { name } => {
@@ -312,10 +345,10 @@ fn handle_saved(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) -> anyho
                 anyhow::bail!("Close the open wallet first.");
             }
             let saved = SavedWallets::open_default()?.load(&name)?;
-            let url = saved.esplora_url.unwrap_or_else(|| saved.spec.net.default_esplora().to_string());
+            let url = saved.server_url.unwrap_or_else(|| default_server(saved.spec.net).to_string());
             let w = AppWallet::load_or_create(saved.spec.clone(), &url)?;
             log(format!("Opened \"{name}\" without a Jade. Connect the Jade to verify addresses and sign."));
-            let _ = tx.send(Event::Opened { spec: saved.spec, esplora_url: url });
+            let _ = tx.send(Event::Opened { spec: saved.spec, server_url: url });
             let _ = tx.send(wallet_snapshot(&w, st.address_count));
             st.wallet = Some(w);
             handle(Command::Sync, st, tx);
@@ -366,7 +399,7 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
         }
         Command::DiscardSigned => {
             st.pending_tx = None;
-            log("Discarded the signed transaction. It was not broadcast.".into());
+            log("Removed the signed transaction from the app.".into());
         }
         cmd @ (Command::ListSaved
         | Command::OpenSaved { .. }
@@ -378,26 +411,26 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                 let _ = tx.send(Event::Error(format!("{e:#}")));
             }
         }
-        Command::Connect { device, net, esplora_url, kind, account, timelock } => {
+        Command::Connect { device, net, server_url, kind, account, timelock } => {
             let _ = tx.send(Event::Busy(true));
             let mut auto_sync = false;
             let result = match st.wallet.as_ref().map(|w| w.spec.clone()) {
                 Some(open) => unlock_jade(&device, open.net, open.kind, open.account, open.timelock, Some(&open), &log)
                     .map(|(client, _)| client),
                 None => unlock_jade(&device, net, kind, account, timelock, None, &log).and_then(|(client, spec)| {
-                    let w = AppWallet::load_or_create(spec.clone(), &esplora_url)?;
+                    let w = AppWallet::load_or_create(spec.clone(), &server_url)?;
                     if spec.timelock.is_some() {
                         // The seed alone cannot find these coins again, so
                         // never leave the lock unrecorded.
                         let saved = SavedWallets::open_default()?;
                         if !saved.list()?.0.iter().any(|s| s.spec == spec) {
                             let name = spec.default_name();
-                            saved.save(&SavedWallet { name: name.clone(), spec: spec.clone(), esplora_url: Some(esplora_url.clone()) })?;
+                            saved.save(&SavedWallet { name: name.clone(), spec: spec.clone(), server_url: Some(server_url.clone()) })?;
                             log(format!("Timelocked wallet saved as \"{name}\". Back up its descriptor too: the recovery phrase alone is not enough to find its coins."));
                         }
                         send_saved(tx)?;
                     }
-                    let _ = tx.send(Event::Opened { spec, esplora_url: esplora_url.clone() });
+                    let _ = tx.send(Event::Opened { spec, server_url: server_url.clone() });
                     let _ = tx.send(wallet_snapshot(&w, st.address_count));
                     st.wallet = Some(w);
                     auto_sync = true;
@@ -420,7 +453,7 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
             }
         }
         Command::Sync => {
-            // Run the blocking Esplora sync on its own thread so the worker
+            // Run the blocking sync on its own thread so the worker
             // can log heartbeats, queue commands, and shut down cleanly
             // instead of being stuck inside the network call.
             if st.sync_done.is_some() {
@@ -456,14 +489,34 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                 log("No sync running to abort.".into());
             }
         }
-        Command::CheckEsplora { url } => {
+        Command::SetServer { url } => {
+            let outcome = (|| -> anyhow::Result<usize> {
+                validate_server_url(&url)?;
+                let w = st.wallet.as_mut().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
+                let copies = SavedWallets::open_default()?.set_server(&w.spec, &url)?;
+                w.server_url = url.clone();
+                send_saved(tx)?;
+                Ok(copies)
+            })();
+            match outcome {
+                Ok(copies) => {
+                    log(format!("Server changed to {url}{}.", if copies > 0 { " and saved" } else { "" }));
+                    let _ = tx.send(Event::ServerSet(url));
+                    handle(Command::Sync, st, tx);
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Error(format!("Server not changed: {e:#}")));
+                }
+            }
+        }
+        Command::CheckServer { url, net } => {
             let _ = tx.send(Event::Busy(true));
-            log(format!("Checking Esplora server {url} …"));
-            match esplora_tip_height(&url) {
-                Ok(height) => log(format!("Esplora server OK: {url} — tip height {height}")),
+            log(format!("Checking server {url} …"));
+            match server_tip_height(&url, net) {
+                Ok(height) => log(format!("Server OK: {url} — tip height {height}")),
                 Err(e) => {
                     let _ = tx.send(Event::Error(format!(
-                        "Esplora server check failed for {url}: {e:#}"
+                        "Server check failed for {url}: {e:#}"
                     )));
                 }
             }
@@ -524,14 +577,15 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
             }
             let _ = tx.send(Event::Busy(false));
         }
-        Command::BuildAndSign { recipients, fee_sat_vb } => {
+        Command::BuildAndSign { recipients, fee_sat_vb, choice } => {
             let _ = tx.send(Event::Busy(true));
-            let outcome = (|| -> anyhow::Result<(String, String, String, bdk_wallet::bitcoin::Transaction)> {
+            let outcome = (|| -> anyhow::Result<(String, String, String, Option<String>, bdk_wallet::bitcoin::Transaction)> {
                 let w = st.wallet.as_mut().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
                 let j = st.jade.as_mut().ok_or_else(|| anyhow::anyhow!("Jade not connected."))?;
-                let psbt = w.build_psbt(&recipients, fee_sat_vb)?;
+                let psbt = w.build_psbt(&recipients, fee_sat_vb, &choice)?;
+                let locked = locked_text(&w.locked_inputs(&psbt.unsigned_tx));
                 // Show exactly what the Jade is about to sign, so a bad
-                // Esplora server or a typo is visible before signing.
+                // server or a typo is visible before signing.
                 let network = w.spec.net.bdk_network();
                 let mut details = String::new();
                 for (i, out) in psbt.unsigned_tx.output.iter().enumerate() {
@@ -549,6 +603,9 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                         details.push_str(&format!("\nOutputs to this wallet are locked again: {}", lock.describe()));
                     }
                 }
+                if let Some(text) = &locked {
+                    details.push_str(&format!("\n{text}"));
+                }
                 log(format!("Transaction to sign:\n{details}"));
                 log(format!("PSBT created ({} input(s)). Confirm on the Jade …", psbt.inputs.len()));
                 let signed_bytes = j.sign_psbt(w.spec.net.jade_name(), &psbt.serialize())?;
@@ -556,12 +613,12 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                     .map_err(|e| anyhow::anyhow!("Jade returned an invalid PSBT: {e}"))?;
                 let final_tx = w.finalize(signed_psbt)?;
                 let hex = bdk_wallet::bitcoin::consensus::encode::serialize_hex(&final_tx);
-                Ok((final_tx.compute_txid().to_string(), hex, details, final_tx))
+                Ok((final_tx.compute_txid().to_string(), hex, details, locked, final_tx))
             })();
             match outcome {
-                Ok((txid, hex, details, final_tx)) => {
+                Ok((txid, hex, details, locked, final_tx)) => {
                     st.pending_tx = Some(final_tx);
-                    let _ = tx.send(Event::Signed { txid, hex, details });
+                    let _ = tx.send(Event::Signed { txid, hex, details, locked });
                 }
                 Err(e) => {
                     let _ = tx.send(Event::Error(format!("{e:#}")));
@@ -569,10 +626,25 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
             }
             let _ = tx.send(Event::Busy(false));
         }
-        Command::Broadcast => {
+        Command::BroadcastMempush => {
             let _ = tx.send(Event::Busy(true));
             let outcome = (|| -> anyhow::Result<String> {
                 let w = st.wallet.as_ref().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
+                let txv = st.pending_tx.as_ref().ok_or_else(|| anyhow::anyhow!("No signed transaction to broadcast."))?;
+                mempush::submit(w.spec.net, txv)
+            })();
+            // Keep the transaction: it is not in the mempool yet, and the
+            // user can still broadcast it through the wallet's server.
+            let _ = tx.send(match outcome {
+                Ok(txid) => Event::MempushAccepted(txid),
+                Err(e) => Event::Error(format!("{e:#}")),
+            });
+            let _ = tx.send(Event::Busy(false));
+        }
+        Command::Broadcast => {
+            let _ = tx.send(Event::Busy(true));
+            let outcome = (|| -> anyhow::Result<String> {
+                let w = st.wallet.as_mut().ok_or_else(|| anyhow::anyhow!("Open a wallet first."))?;
                 let txv = st.pending_tx.as_ref().ok_or_else(|| anyhow::anyhow!("No signed transaction to broadcast."))?;
                 w.broadcast(txv)
             })();
@@ -580,6 +652,9 @@ fn handle(cmd: Command, st: &mut WorkerState, tx: &Sender<Event>) {
                 Ok(txid) => {
                     st.pending_tx = None;
                     let _ = tx.send(Event::Broadcasted(txid));
+                    if let Some(w) = &st.wallet {
+                        let _ = tx.send(wallet_snapshot(w, st.address_count));
+                    }
                 }
                 Err(e) => {
                     let _ = tx.send(Event::Error(format!("{e:#}")));
@@ -657,7 +732,7 @@ fn spawn_worker() -> (Sender<Command>, Receiver<Event>, std::thread::JoinHandle<
                                 .map(|s| s.elapsed().as_secs())
                                 .unwrap_or(0);
                             let _ = ev_tx.send(Event::Log(format!(
-                                "Sync still running… {secs}s elapsed (waiting for Esplora replies)"
+                                "Sync still running… {secs}s elapsed (waiting for the server)"
                             )));
                         }
                     }
@@ -861,13 +936,19 @@ struct App {
     worker: Option<std::thread::JoinHandle<()>>,
     shutting_down: bool,
     ports: Vec<String>,
+    /// Also list serial ports that do not look like a Jade.
+    all_ports: bool,
     selected_port: String,
     link: Link,
     tcp_address: String,
     net: Net,
     addr_kind: AddrKind,
     subaccount: u32,
-    esplora_urls: [String; 4],
+    /// Server form: the chosen backend, and a URL per backend and network.
+    backend: Backend,
+    server_urls: [[String; 4]; 2],
+    /// The server that the open wallet uses.
+    open_server: String,
     tab: Tab,
     tab_switch_time: f64,
     show_log: bool,
@@ -906,6 +987,14 @@ struct App {
     signed_txid: String,
     signed_hex: String,
     signed_details: String,
+    /// mempush.com accepted the signed transaction.
+    mempush_accepted: bool,
+    /// Why the signed transaction is not valid yet.
+    signed_locked: Option<String>,
+    /// Coin choice for the next payment.
+    include_locked: bool,
+    choose_coins: bool,
+    chosen: HashSet<OutPoint>,
     demo: bool,
     log: Vec<String>,
 }
@@ -913,7 +1002,7 @@ struct App {
 impl App {
     fn new() -> Self {
         let (cmd_tx, ev_rx, worker) = spawn_worker();
-        let ports = jade::available_ports();
+        let ports = jade::available_ports(false);
         let selected_port = ports.first().cloned().unwrap_or_default();
         // Demo mode (for screenshots/UI preview without hardware):
         //   jade-wallet --demo [--tab=overview|receive|send|coins|transactions]
@@ -941,13 +1030,16 @@ impl App {
             worker: Some(worker),
             shutting_down: false,
             ports,
+            all_ports: false,
             selected_port,
             link: if tcp_arg.is_some() { Link::Tcp } else { Link::Serial },
             tcp_address: tcp_arg.unwrap_or_else(|| jade::DEFAULT_TCP_ADDRESS.to_string()),
             net: Net::Mainnet,
             addr_kind: AddrKind::NativeSegwit,
             subaccount: 0,
-            esplora_urls: Net::ALL.map(|n| n.default_esplora().to_string()),
+            backend: Backend::ALL[0],
+            server_urls: default_server_urls(),
+            open_server: String::new(),
             tab: Tab::Overview,
             tab_switch_time: 0.0,
             show_log: true,
@@ -981,6 +1073,11 @@ impl App {
             signed_txid: String::new(),
             signed_hex: String::new(),
             signed_details: String::new(),
+            mempush_accepted: false,
+            signed_locked: None,
+            include_locked: false,
+            choose_coins: false,
+            chosen: HashSet::new(),
             demo,
             log: vec!["Ready. Open a saved wallet, or add a new one from a Jade over USB or an emulated Jade over TCP.".to_string()],
         };
@@ -1014,10 +1111,10 @@ impl App {
                 .map(|(name, timelock)| SavedWallet {
                     name: name.to_string(),
                     spec: WalletSpec { timelock, ..spec.clone() },
-                    esplora_url: None,
+                    server_url: None,
                 })
                 .to_vec();
-            app.wallet_opened(spec, None);
+            app.wallet_opened(spec, default_server(Net::Signet).to_string());
             let demo_now = unix_now();
             app.coins = [(50_000u64, 1_100u32, None), (42_000, 1_010, None), (21_456, 420, Some(588u64)), (10_000, 0, None)]
                 .into_iter()
@@ -1051,9 +1148,9 @@ impl App {
                 ),
             ];
             app.txs = vec![
+                ("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string(), 85_956, None, Some(140), Some(1_700_050_000)),
                 ("a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2".to_string(), 50_000, Some(812_345), Some(120), Some(1_700_000_000)),
                 ("f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5".to_string(), -12_500, Some(812_400), Some(95), Some(1_699_900_000)),
-                ("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string(), 85_956, None, Some(140), Some(1_700_050_000)),
             ];
             app.log = vec![
                 "Opening /dev/ttyACM0 on Signet …".to_string(),
@@ -1075,13 +1172,11 @@ impl App {
     }
 
     /// Show `spec` as the open wallet and copy its settings to the form.
-    fn wallet_opened(&mut self, spec: WalletSpec, esplora_url: Option<String>) {
+    fn wallet_opened(&mut self, spec: WalletSpec, server_url: String) {
         self.net = spec.net;
         self.addr_kind = spec.kind;
         self.subaccount = spec.account;
-        if let Some(url) = esplora_url {
-            self.esplora_urls[spec.net.index()] = url;
-        }
+        self.show_server(spec.net, server_url);
         self.save_name = self
             .saved
             .iter()
@@ -1094,6 +1189,15 @@ impl App {
         self.adding = false;
     }
 
+    /// `url` is the server of the open wallet: also show it in the form.
+    fn show_server(&mut self, net: Net, url: String) {
+        if let Ok(backend) = Backend::of(&url) {
+            self.backend = backend;
+            self.server_urls[backend.index()][net.index()] = url.clone();
+        }
+        self.open_server = url;
+    }
+
     /// Forget the open wallet and the Jade.
     fn wallet_closed(&mut self) {
         self.connected = false;
@@ -1103,10 +1207,36 @@ impl App {
         self.addresses.clear();
         self.txs.clear();
         self.coins.clear();
+        self.reset_coin_choice();
+        // The next new wallet starts with the default server again.
+        self.backend = Backend::ALL[0];
+        self.server_urls = default_server_urls();
+        self.open_server.clear();
         self.signed_txid.clear();
         self.signed_hex.clear();
         self.signed_details.clear();
         self.tab = Tab::Overview;
+    }
+
+    fn reset_coin_choice(&mut self) {
+        self.include_locked = false;
+        self.choose_coins = false;
+        self.chosen.clear();
+    }
+
+    /// The coins that the payment in the Send tab may use.
+    fn usable_coins(&self) -> impl Iterator<Item = &Coin> {
+        self.coins
+            .iter()
+            .filter(|c| c.status.is_spendable() || self.include_locked)
+            .filter(|c| !self.choose_coins || self.chosen.contains(&c.outpoint))
+    }
+
+    fn coin_choice(&self) -> CoinChoice {
+        CoinChoice {
+            coins: self.choose_coins.then(|| self.usable_coins().map(|c| c.outpoint).collect()),
+            include_locked: self.include_locked,
+        }
     }
 
     fn spendable_sat(&self) -> u64 {
@@ -1134,7 +1264,7 @@ impl App {
     /// command sender away (also a stop signal on its own), and let the
     /// worker thread drop the Jade port and wallet as it exits. The join
     /// runs on a detached thread so closing the window never blocks on a
-    /// slow Esplora reply; the worker stops as soon as its current
+    /// slow server reply; the worker stops as soon as its current
     /// network batch returns, and process exit ends anything still stuck.
     fn initiate_shutdown(&mut self) {
         if self.shutting_down {
@@ -1183,6 +1313,14 @@ impl App {
         }
     }
 
+    /// List the ports again, and keep the selected one if it is still there.
+    fn refresh_ports(&mut self) {
+        self.ports = jade::available_ports(self.all_ports);
+        if !self.ports.contains(&self.selected_port) {
+            self.selected_port = self.ports.first().cloned().unwrap_or_default();
+        }
+    }
+
     fn serial_picker(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Serial port").color(MUTED).size(12.0));
         ui.horizontal(|ui| {
@@ -1195,14 +1333,18 @@ impl App {
                     }
                 });
             if ui.button(icon::ARROWS_CLOCKWISE).on_hover_text("Refresh serial ports").clicked() {
-                self.ports = jade::available_ports();
-                if self.selected_port.is_empty() {
-                    self.selected_port = self.ports.first().cloned().unwrap_or_default();
-                }
+                self.refresh_ports();
             }
         });
+        if ui
+            .checkbox(&mut self.all_ports, "Show all serial ports")
+            .on_hover_text("For a Jade that is not recognised by its USB id")
+            .changed()
+        {
+            self.refresh_ports();
+        }
         if self.ports.is_empty() {
-            ui.label(RichText::new("No serial ports found. Plug in the Jade.").color(AMBER).size(12.0));
+            ui.label(RichText::new(if self.all_ports { "No serial ports found. Plug in the Jade." } else { "No Jade found. Plug it in, turn it on and refresh." }).color(AMBER).size(12.0));
         }
     }
 
@@ -1228,8 +1370,11 @@ impl App {
         }
     }
 
-    fn esplora_url(&self) -> &str {
-        &self.esplora_urls[self.net.index()]
+    /// The server in the form, completed and checked.
+    fn server_url(&self) -> Result<String, String> {
+        self.backend
+            .parse_url(&self.server_urls[self.backend.index()][self.net.index()])
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn poll_events(&mut self) {
@@ -1243,7 +1388,8 @@ impl App {
                     self.jade_state = state;
                     self.jade_info = info;
                 }
-                Event::Opened { spec, esplora_url } => self.wallet_opened(spec, Some(esplora_url)),
+                Event::Opened { spec, server_url } => self.wallet_opened(spec, server_url),
+                Event::ServerSet(url) => self.show_server(self.net, url),
                 Event::Saved(saved) => self.saved = saved,
                 Event::BackupWritten(path) => self.backup_written = path,
                 Event::Imported => self.import_text.clear(),
@@ -1255,13 +1401,20 @@ impl App {
                     self.addresses = addresses;
                     self.txs = txs;
                 }
-                Event::Signed { txid, hex, details } => {
+                Event::Signed { txid, hex, details, locked } => {
+                    self.signed_locked = locked;
                     self.signed_txid = txid;
                     self.signed_hex = hex;
+                    self.mempush_accepted = false;
                     self.signed_details = details;
                     self.log.push("Transaction signed by Jade. Review it, then broadcast.".into());
                 }
+                Event::MempushAccepted(txid) => {
+                    self.mempush_accepted = true;
+                    self.log.push(format!("mempush.com accepted the transaction and will push it to the network: {}", mempush::transaction_url(self.net, &txid)));
+                }
                 Event::Broadcasted(txid) => {
+                    self.reset_coin_choice();
                     self.log.push(format!("Broadcasted! txid: {txid}"));
                     self.signed_txid.clear();
                     self.signed_hex.clear();
@@ -1378,6 +1531,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     self.saved_card(ui);
+                    self.server_card(ui);
                 });
             });
     }
@@ -1510,7 +1664,7 @@ impl App {
         let editable = !self.busy;
         let lock = self.chosen_timelock();
         ui.label(RichText::new("Add a new wallet").size(22.0).strong().color(WHITE));
-        ui.label(RichText::new("These settings cannot change once the wallet exists. If unsure, keep the defaults.").color(MUTED));
+        ui.label(RichText::new("Except for the server, these settings cannot change once the wallet exists. If unsure, keep the defaults.").color(MUTED));
         ui.add_space(8.0);
         card(ui, "1 · NETWORK", |ui| {
             self.network_picker(ui, editable);
@@ -1530,7 +1684,7 @@ impl App {
             ui.collapsing("Advanced: subaccount and server", |ui| {
                 self.subaccount_picker(ui, editable, &lock);
                 ui.add_space(8.0);
-                self.esplora_picker(ui, editable);
+                self.server_picker(ui, editable);
             });
         });
     }
@@ -1582,24 +1736,35 @@ impl App {
         );
     }
 
-    fn esplora_picker(&mut self, ui: &mut egui::Ui, editable: bool) {
-        ui.label(RichText::new("Esplora server").color(MUTED).size(12.0));
-        let idx = self.net.index();
-        let check_cmd_tx = self.cmd_tx.clone();
-        ui.add_enabled_ui(editable, |ui| {
-            ui.horizontal(|ui| {
-                let field_width = (ui.available_width() - 92.0).max(80.0);
-                ui.add(egui::TextEdit::singleline(&mut self.esplora_urls[idx]).desired_width(field_width));
-                let can_check = !self.busy && !self.esplora_urls[idx].trim().is_empty();
-                if ui.add_enabled(can_check, egui::Button::new(format!("{} Check", icon::CHECK))).clicked() {
-                    if let Some(tx) = &check_cmd_tx {
-                        let _ = tx.send(Command::CheckEsplora { url: self.esplora_urls[idx].clone() });
-                    }
+    fn server_picker(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ui.label(RichText::new("Server for sync and broadcast").color(MUTED).size(12.0));
+        ui.horizontal(|ui| {
+            for backend in Backend::ALL {
+                if choice_pill(ui, editable, self.backend == backend, backend.display()) {
+                    self.backend = backend;
                 }
-            });
+            }
         });
-        if ui.add_enabled(editable, egui::Button::new(format!("{} Reset to default server", icon::ARROW_COUNTER_CLOCKWISE)).small()).clicked() {
-            self.esplora_urls[idx] = self.net.default_esplora().to_string();
+        ui.add_space(4.0);
+        let default = self.backend.default_url(self.net);
+        let url = self.server_url();
+        let field = &mut self.server_urls[self.backend.index()][self.net.index()];
+        let mut check = false;
+        // The left panel is narrow: the URL gets a full row.
+        ui.add_enabled(editable, egui::TextEdit::singleline(field).hint_text(default).desired_width(f32::INFINITY));
+        ui.horizontal_wrapped(|ui| {
+            check = ui.add_enabled(editable && url.is_ok(), egui::Button::new(format!("{} Check", icon::CHECK))).clicked();
+            let reset = egui::Button::new(format!("{} Default", icon::ARROW_COUNTER_CLOCKWISE));
+            if ui.add_enabled(editable && field != default, reset).on_hover_text("Reset to the default server").clicked() {
+                *field = default.to_string();
+            }
+        });
+        match url {
+            Ok(url) if check => self.send_cmd(Command::CheckServer { url, net: self.net }),
+            Ok(_) => {}
+            Err(e) => {
+                ui.label(RichText::new(e).color(RED).size(11.5));
+            }
         }
     }
 
@@ -1638,7 +1803,7 @@ impl App {
         ui.add_space(8.0);
         for (symbol, title, text) in [
             (icon::KEY, "The Jade keeps the keys", "Private keys never leave the Jade. This app only gets public keys, so it can see your coins but cannot spend them."),
-            (icon::EYE, "The app watches the coins", "It asks an Esplora server for your balance and transactions. A saved wallet works for this without the Jade."),
+            (icon::EYE, "The app watches the coins", "It asks an Electrum or Esplora server for your balance and transactions. A saved wallet works for this without the Jade."),
             (icon::PAPER_PLANE_TILT, "You approve on the Jade", "To pay, the app prepares the transaction, you check and sign it on the Jade, and then the app broadcasts it."),
         ] {
             card(ui, "", |ui| {
@@ -1681,7 +1846,7 @@ impl App {
                 row("Timelock", RichText::new(timelock_text(&spec)).color(lock_color));
                 row("Fingerprint", RichText::new(&spec.fingerprint).monospace());
                 row("Path", RichText::new(wallet_path_string(spec.net, spec.kind, spec.account, spec.timelock)).monospace());
-                row("Server", RichText::new(self.esplora_url()));
+                row("Server", RichText::new(&self.open_server));
             });
             ui.add_space(6.0);
             // Stored with the wallet, so it needs no Jade.
@@ -1728,6 +1893,7 @@ impl App {
                 });
             });
             self.spendable_summary(ui);
+            self.mempool_summary(ui);
             if !self.connected {
                 ui.label(RichText::new("Watch-only: connect the Jade in the right panel to verify addresses and sign.").color(AMBER).size(12.0));
             }
@@ -1750,7 +1916,7 @@ impl App {
                         )
                         .on_hover_text("Open in mempool.space explorer");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(height.map(|h| format!("block {h}")).unwrap_or_else(|| "unconfirmed".into())).color(MUTED).size(12.0));
+                            ui.label(RichText::new(height.map(|h| format!("block {h}")).unwrap_or_else(|| "in mempool".into())).color(if height.is_some() { MUTED } else { AMBER }).size(12.0));
                             if let Some(t) = time {
                                 ui.label(RichText::new(format_unix_time(*t)).color(MUTED).size(12.0));
                             }
@@ -1916,7 +2082,7 @@ impl App {
             .map(|(_, amt)| parse_btc_amount(amt))
             .collect();
         let total_sat = parsed.iter().flatten().fold(0u64, |sum, sat| sum.saturating_add(*sat));
-        let spendable = self.spendable_sat();
+        let available: u64 = self.usable_coins().map(|c| c.sat).sum();
         let fee_ok = self.fee_sat_vb.trim().parse::<f32>().map(|f| f >= 0.1 && f <= 1000.0).unwrap_or(false);
         let outputs_ok = !self.outputs.is_empty()
             && self
@@ -1925,7 +2091,7 @@ impl App {
                 .zip(&parsed)
                 .all(|((addr, _), sat)| !addr.trim().is_empty() && sat.map(|s| s > 0).unwrap_or(false))
             && total_sat > 0
-            && total_sat <= spendable;
+            && total_sat <= available;
         let any_output_touched = self
             .outputs
             .iter()
@@ -1950,7 +2116,7 @@ impl App {
                     );
                     if ui
                         .small_button("Max")
-                        .on_hover_text("Set this output to 95% of the remaining spendable balance")
+                        .on_hover_text("Set this output to 95% of the remaining coins for this payment")
                         .clicked()
                     {
                         max_idx = Some(i);
@@ -1979,7 +2145,7 @@ impl App {
                         .filter(|(j, _)| *j != i)
                         .filter_map(|(_, s)| *s)
                         .sum();
-                    let remaining = spendable.saturating_sub(others);
+                    let remaining = available.saturating_sub(others);
                     // Leave room for fees: worker/BDK will reject if too much, so use 95% as a hint.
                     self.outputs[i].1 = format_btc(remaining.saturating_mul(95) / 100);
                 }
@@ -1987,6 +2153,8 @@ impl App {
             if ui.small_button(format!("{} Add output", icon::PLUS)).clicked() {
                 self.outputs.push((String::new(), String::new()));
             }
+            ui.add_space(8.0);
+            self.coin_picker(ui, available);
             ui.add_space(8.0);
             ui.label("Fee (sat/vB)");
             ui.horizontal(|ui| {
@@ -2008,7 +2176,7 @@ impl App {
                 ui.label(RichText::new("Change goes back to this wallet, where its lock starts again.").color(AMBER).size(12.0));
             }
             if any_output_touched && !outputs_ok {
-                ui.label(RichText::new("Each output needs an address and an amount above 0, and the total must not exceed the spendable balance.").color(RED).size(12.0));
+                ui.label(RichText::new("Each output needs an address and an amount above 0, and the total must not exceed the coins for this payment.").color(RED).size(12.0));
             }
             if !fee_ok && !self.fee_sat_vb.trim().is_empty() {
                 ui.label(RichText::new("Fee must be between 0.1 and 1000 sat/vB.").color(RED).size(12.0));
@@ -2024,7 +2192,7 @@ impl App {
                         .filter_map(|((addr, _), sat)| sat.map(|sat| (addr.trim().to_string(), sat)))
                         .collect();
                     if !recipients.is_empty() {
-                        let _ = self.send_cmd(Command::BuildAndSign { recipients, fee_sat_vb: fee });
+                        let _ = self.send_cmd(Command::BuildAndSign { recipients, fee_sat_vb: fee, choice: self.coin_choice() });
                     }
                 }
             }
@@ -2056,15 +2224,86 @@ impl App {
                     if ui.add_enabled(!self.busy, primary_button(&format!("{} Broadcast transaction", icon::BROADCAST))).clicked() {
                         let _ = self.send_cmd(Command::Broadcast);
                     }
-                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{} Discard", icon::TRASH)).color(RED))).clicked() {
+                    if ui
+                        .add_enabled(!self.busy && !self.mempush_accepted, egui::Button::new(format!("{} Broadcast with mempush.com", icon::PAPER_PLANE_TILT)))
+                        .on_hover_text(format!("Sends the signed transaction to {}", mempush::network_url(self.net)))
+                        .clicked()
+                    {
+                        self.send_cmd(Command::BroadcastMempush);
+                    }
+                    let (symbol, label) = if self.mempush_accepted { (icon::CHECK, "Done") } else { (icon::TRASH, "Discard") };
+                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new(format!("{symbol} {label}")).color(if self.mempush_accepted { JADE } else { RED }))).clicked() {
                         let _ = self.send_cmd(Command::DiscardSigned);
                         self.signed_txid.clear();
                         self.signed_hex.clear();
                         self.signed_details.clear();
                     }
                 });
+                if let Some(text) = &self.signed_locked {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("{} {text} Your server refuses it until then. This app forgets it when you close it: copy the hex, or give it to mempush.com, which keeps trying.", icon::CLOCK)).color(AMBER).size(12.0));
+                }
+                if self.mempush_accepted {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("mempush.com has the transaction and will push it to the network. Sync later to see it here. Do not spend the same coins again before that.").color(AMBER).size(12.0));
+                    ui.hyperlink_to(
+                        format!("{} Follow it on mempush.com", icon::ARROW_UP_RIGHT),
+                        mempush::transaction_url(self.net, &self.signed_txid),
+                    );
+                }
             });
         }
+    }
+
+    /// Which coins the payment spends: automatic or chosen one by one, and
+    /// whether coins that are still locked count.
+    fn coin_picker(&mut self, ui: &mut egui::Ui, available: u64) {
+        let editable = !self.busy;
+        ui.label("Coins to spend");
+        ui.horizontal(|ui| {
+            for (choose, label) in [(false, "Automatic"), (true, "Choose coins")] {
+                if choice_pill(ui, editable, self.choose_coins == choose, label) {
+                    self.choose_coins = choose;
+                }
+            }
+        });
+        if self.include_locked || self.coins.iter().any(|c| !c.status.is_spendable()) {
+            ui.add_enabled(editable, egui::Checkbox::new(&mut self.include_locked, "Also spend coins that are still locked"));
+            if self.include_locked {
+                ui.label(RichText::new("You can sign now, but the network accepts the transaction only after the locks have passed.").color(AMBER).size(12.0));
+            }
+        }
+        if self.choose_coins {
+            if self.coins.is_empty() {
+                ui.label(RichText::new("No coins. Sync the wallet after you receive some.").color(MUTED));
+            }
+            let (coins, chosen, include_locked) = (&self.coins, &mut self.chosen, self.include_locked);
+            egui::ScrollArea::vertical().id_salt("coin_picker").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                for coin in coins {
+                    let usable = coin.status.is_spendable() || include_locked;
+                    let mut on = usable && chosen.contains(&coin.outpoint);
+                    let state = match &coin.status {
+                        CoinStatus::Spendable if coin.height.is_none() => "in mempool".to_string(),
+                        CoinStatus::Spendable => format!("{} confirmations", coin.confirmations),
+                        CoinStatus::Locked { estimate, .. } => format!("locked, release {}", release_text(*estimate, unix_now())),
+                        CoinStatus::AwaitingConfirmation => "lock not started".to_string(),
+                    };
+                    let text = format!("{} BTC · {}:{} · {state}", format_btc(coin.sat), short_txid(&coin.outpoint.txid.to_string()), coin.outpoint.vout);
+                    let changed = ui
+                        .add_enabled(editable && usable, egui::Checkbox::new(&mut on, RichText::new(text).size(12.5)))
+                        .on_hover_text(&coin.address)
+                        .changed();
+                    if changed {
+                        if on {
+                            chosen.insert(coin.outpoint);
+                        } else {
+                            chosen.remove(&coin.outpoint);
+                        }
+                    }
+                }
+            });
+        }
+        ui.label(RichText::new(format!("{available} sat for this payment and its fee")).color(MUTED).size(12.0));
     }
 
     /// Spendable and locked totals, with the next release.
@@ -2080,6 +2319,19 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Transactions that wait for a block. The balance includes them.
+    fn mempool_summary(&self, ui: &mut egui::Ui) {
+        let waiting: Vec<i64> = self.txs.iter().filter(|tx| tx.2.is_none()).map(|tx| tx.1).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        ui.label(
+            RichText::new(format!("{} In mempool: {} unconfirmed, {:+} sat (included in the balance)", icon::CLOCK, waiting.len(), waiting.iter().sum::<i64>()))
+                .color(AMBER)
+                .size(12.0),
+        );
     }
 
     fn coins_tab(&mut self, ui: &mut egui::Ui) {
@@ -2127,7 +2379,7 @@ impl App {
                         coin.address,
                         match coin.height {
                             Some(h) => format!("block {h}, {} confirmations", coin.confirmations),
-                            None => "unconfirmed".to_string(),
+                            None => "in mempool".to_string(),
                         }
                     ))
                     .color(MUTED)
@@ -2190,12 +2442,15 @@ impl App {
     /// from the settings in the form.
     fn connect(&self, timelock: Option<Timelock>) {
         let Some(device) = self.device() else { return };
+        // An open wallet keeps its server.
+        let server_url = if self.wallet.is_some() { Ok(self.open_server.clone()) } else { self.server_url() };
+        let Ok(server_url) = server_url else { return };
         // The Jade only accepts native SegWit scripts with a timelock.
         let kind = if timelock.is_some() { AddrKind::NativeSegwit } else { self.addr_kind };
         self.send_cmd(Command::Connect {
             device,
             net: self.net,
-            esplora_url: self.esplora_url().to_string(),
+            server_url,
             kind,
             account: self.subaccount,
             timelock,
@@ -2220,7 +2475,11 @@ impl App {
                     if lock.is_err() {
                         ui.label(RichText::new("Complete the timelock, or turn it off.").color(AMBER).size(11.5));
                     }
-                    let can = !self.busy && self.device().is_some() && lock.is_ok();
+                    let server_ok = self.wallet.is_some() || self.server_url().is_ok();
+                    if !server_ok {
+                        ui.label(RichText::new("Correct the server under Advanced.").color(AMBER).size(11.5));
+                    }
+                    let can = !self.busy && self.device().is_some() && lock.is_ok() && server_ok;
                     if ui.add_enabled(can, primary_button(&format!("{} Connect & unlock Jade", icon::PLUG))).clicked() {
                         if let Ok(timelock) = lock {
                             self.connect(timelock);
@@ -2381,6 +2640,25 @@ impl App {
         });
     }
 
+    /// Server of the open wallet. A new wallet has it in its form.
+    fn server_card(&mut self, ui: &mut egui::Ui) {
+        if self.wallet.is_none() {
+            return;
+        }
+        card(ui, "SERVER", |ui| {
+            ui.add(egui::Label::new(RichText::new(&self.open_server).size(12.0)).wrap());
+            ui.collapsing("Change server", |ui| {
+                self.server_picker(ui, !self.busy);
+                let url = self.server_url().ok().filter(|url| *url != self.open_server);
+                if ui.add_enabled(!self.busy && !self.demo && url.is_some(), egui::Button::new(format!("{} Use this server", icon::CHECK))).clicked() {
+                    if let Some(url) = url {
+                        self.send_cmd(Command::SetServer { url });
+                    }
+                }
+            });
+        });
+    }
+
     fn backup_card(&mut self, ui: &mut egui::Ui) {
         let Some(spec) = self.wallet.clone() else { return };
         card(ui, "DESCRIPTOR BACKUP", |ui| {
@@ -2421,6 +2699,7 @@ impl App {
                 ui.label(RichText::new("No transactions yet.").color(MUTED));
                 return;
             }
+            self.mempool_summary(ui);
             egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Txid").strong().color(MUTED).size(12.0));
@@ -2446,7 +2725,7 @@ impl App {
                             }
                             match height {
                                 Some(h) => pill(ui, &format!("block {h}"), JADE),
-                                None => pill(ui, "unconfirmed", AMBER),
+                                None => pill(ui, "in mempool", AMBER),
                             }
                             let (txt, col) = if *net_sat >= 0 { (format!("+{net_sat} sat"), JADE) } else { (format!("{net_sat} sat"), RED) };
                             ui.label(RichText::new(txt).color(col));
@@ -2615,16 +2894,15 @@ mod tests {
     }
 
     #[test]
-    fn check_esplora_rejects_plain_http_without_network() {
+    fn check_server_rejects_plain_connections_without_network() {
         let (tx, rx, handle) = spawn_worker();
-        tx.send(Command::CheckEsplora {
-            url: "http://mempool.space/api".to_string(),
-        })
-        .unwrap();
-        let found = collect_events_until(&rx, |ev| {
-            matches!(ev, Event::Error(s) if s.contains("Esplora server check failed"))
-        });
-        assert!(found, "expected an Esplora check failure error event");
+        for url in ["http://mempool.space/api", "tcp://mempool.space:50001"] {
+            tx.send(Command::CheckServer { url: url.to_string(), net: Net::Mainnet }).unwrap();
+            let found = collect_events_until(&rx, |ev| {
+                matches!(ev, Event::Error(s) if s.contains("Server check failed") && s.contains("localhost"))
+            });
+            assert!(found, "expected a server check failure for {url}");
+        }
         tx.send(Command::Shutdown).unwrap();
         join_within(handle, 5);
     }
@@ -2653,7 +2931,7 @@ mod tests {
         jade::JadeClient::connect(&device).unwrap().call("debug_set_mnemonic", Some(params)).unwrap();
 
         let (tx, rx, handle) = spawn_worker();
-        // Everything up to the wanted event. No Esplora server runs here, so
+        // Everything up to the wanted event. No server runs here, so
         // sync errors are expected.
         let wait = |want: &dyn Fn(&Event) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(40);
@@ -2670,7 +2948,7 @@ mod tests {
         let connect = |timelock| Command::Connect {
             device: device.clone(),
             net: Net::Signet,
-            esplora_url: "http://127.0.0.1:1".into(),
+            server_url: "tcp://127.0.0.1:1".into(),
             kind: AddrKind::NativeSegwit,
             account: 0,
             timelock,

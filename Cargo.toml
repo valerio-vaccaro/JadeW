@@ -1,8 +1,8 @@
 [package]
 name = "jade-wallet"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
-description = "Graphical Bitcoin wallet: BDK sync, Blockstream Jade signing over USB or an emulator on TCP, Esplora broadcast"
+description = "Graphical Bitcoin wallet: BDK watch-only wallet, Blockstream Jade signing over USB or an emulator on TCP, Electrum or Esplora sync and broadcast"
 license = "MIT"
 authors = ["Valerio Vaccaro"]
 repository = "https://github.com/valerio-vaccaro/JadeW"
@@ -31,6 +31,7 @@ anyhow = "1"
 base64 = "0.22"
 qrcode = "0.14"
 image = { version = "0.25", default-features = false }
+bdk_electrum = { version = "0.21", default-features = false, features = ["use-rustls-ring"] }
 
 [profile.release]
 opt-level = 2

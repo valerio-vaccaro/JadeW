@@ -20,14 +20,14 @@ public keys.
 2. Unlock it with `auth_user`. You type the PIN on the Jade itself.
 3. Read the account xpub with `get_xpub` and build a watch-only BDK
    descriptor from it.
-4. Sync the wallet with an Esplora server. The first sync is a full
-   scan; later syncs use revealed scripts only.
+4. Sync the wallet with an Electrum server (default) or an Esplora API. The first sync is a full
+   scan; later syncs check the revealed addresses and the next 20.
 5. Show the balance, a receive address, and the transaction list.
    Reveal a new address and confirm it on the Jade screen with
    `get_receive_address`.
 6. Build a PSBT with BDK, send it to the Jade with `sign_psbt`,
    finalize it with BDK, and show the signed transaction.
-7. Broadcast the signed transaction through Esplora when you press
+7. Broadcast the signed transaction through the same server when you press
    the broadcast button. Nothing is broadcast before that.
 
 8. Save wallets and open them without the Jade, lock coins with a
@@ -58,7 +58,7 @@ jade-wallet --tcp
 See [Install](install.md) for the system packages you need, and the
 [wallet guide](wallet.md) for networks, address types and security.
 
-Version 0.1.1 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
+Version 0.1.2 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
 [github.com/valerio-vaccaro/JadeW](https://github.com/valerio-vaccaro/JadeW).
 License: MIT. See [LICENSE](https://github.com/valerio-vaccaro/JadeW/blob/main/LICENSE)
 in the repository.

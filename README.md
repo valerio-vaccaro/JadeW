@@ -8,7 +8,7 @@ Documentation: <https://valerio-vaccaro.github.io/JadeW/>
 ![Overview tab](https://raw.githubusercontent.com/valerio-vaccaro/JadeW/main/docs/screenshots/overview.png)
 
 Built with egui/eframe for the window, BDK (`bdk_wallet`) for the
-watch-only wallet, Esplora for sync and broadcast, and a small CBOR client
+watch-only wallet, an Electrum server or Esplora API for sync and broadcast, and a small CBOR client
 for the Jade protocol.
 
 ## What it does
@@ -22,12 +22,13 @@ for the Jade protocol.
 3. Read the master xpub and the BIP84 account xpub at `m/84'/coin'/0'`
    with `get_xpub`. Build a watch-only BDK descriptor from them:
    `wpkh([fingerprint/84'/coin'/0']xpub/0/*)` and the `/1/*` change branch.
-4. Sync the wallet with an Esplora server. The first sync is a full scan.
-   Later syncs use revealed scripts only. The wallet is saved under
+4. Sync the wallet with an Electrum server (default) or an Esplora API. The first sync is a full scan.
+   Later syncs check the revealed addresses and the next 20.
+   Both include transactions in the mempool. The wallet is saved under
    `~/.jade-wallet/wallet-<network>-<kind>-a<account>-<fingerprint>.db`.
-   The log shows sync progress: the Esplora tip height first, then the
+   The log shows sync progress: the server's tip height first, then the
    scan stage, elapsed seconds, and a heartbeat line every 5 seconds
-   while Esplora is slow to answer. Sync runs on its own thread, so
+   while the server is slow to answer. Sync runs on its own thread, so
    closing the app cancels the sync, closes the Jade port, and stops
    the worker instead of leaving it running. A cancelled sync never
    applies or saves a half-fetched update.
@@ -37,8 +38,9 @@ for the Jade protocol.
 6. Build a PSBT with BDK, send it to the Jade with `sign_psbt`, finalize
    it with BDK, and show the signed transaction. Fragmented Jade replies
    (`seqnum`/`seqlen` plus `get_extended_data`) are joined for you.
-7. Broadcast the signed transaction through Esplora when you press the
-   broadcast button. Nothing is broadcast before that.
+7. Broadcast the signed transaction through the same server when you press the
+   broadcast button, or through mempush.com with the button next to it.
+   Nothing is broadcast before that.
 
 ## Download
 
@@ -83,18 +85,21 @@ only: an emulator has no secure hardware and the TCP link is not encrypted.
 
 ## Networks
 
-| Network | BDK network | Jade network | Default Esplora server |
-| --- | --- | --- | --- |
-| Mainnet | `Bitcoin` | `mainnet` | `https://mempool.space/api` |
-| Testnet v3 | `Testnet` | `testnet` | `https://mempool.space/testnet/api` |
-| Testnet v4 | `Testnet4` | `testnet` | `https://mempool.space/testnet4/api` |
-| Signet | `Signet` | `testnet` | `https://mempool.space/signet/api` |
+| Network | BDK network | Jade network | Default Electrum server | Default Esplora server |
+| --- | --- | --- | --- | --- |
+| Mainnet | `Bitcoin` | `mainnet` | `ssl://electrum.blockstream.info:50002` | `https://mempool.space/api` |
+| Testnet v3 | `Testnet` | `testnet` | `ssl://electrum.blockstream.info:60002` | `https://mempool.space/testnet/api` |
+| Testnet v4 | `Testnet4` | `testnet` | `ssl://blackie.c3-soft.com:57010` | `https://mempool.space/testnet4/api` |
+| Signet | `Signet` | `testnet` | `ssl://mempool.space:60602` | `https://mempool.space/signet/api` |
 
 Jade firmware only knows mainnet and testnet, so testnet v3, testnet v4 and
 signet all use Jade `testnet`. They share testnet keys and `tb1` addresses.
-BDK and the Esplora server keep the three chains apart, and each one gets
+BDK and the server keep the three chains apart, and each one gets
 its own wallet file. The Jade must allow test networks for the last three.
-You can edit the Esplora server per network under **Add new wallet**, **Advanced**.
+
+The app uses an Electrum server by default. To choose Esplora or another URL,
+open **Advanced** under **Add new wallet**, or **Change server** in the left
+panel while a wallet is open. A saved wallet remembers its server.
 
 ## Screenshots
 
@@ -162,7 +167,8 @@ A timelock cannot be undone. Read the
 
 Fixed in this app:
 
-- PIN server and Esplora URLs must be HTTPS. Plain HTTP is allowed only
+- PIN server and Esplora URLs must be HTTPS, and Electrum servers must use
+  `ssl://` with a valid certificate. Plain HTTP and `tcp://` are allowed only
   for localhost. Onion PIN URLs are skipped, because there is no Tor here,
   and the default HTTPS PIN server is used instead.
 - PIN server replies are never written to the log or into error text.
@@ -178,8 +184,8 @@ Fixed in this app:
 
 Still true by design:
 
-- The Esplora server sees your addresses and can lie about balances. Use
-  a server you trust, or your own Esplora on localhost.
+- The Electrum or Esplora server sees your addresses and can lie about balances. Use
+  a server you trust, or your own on localhost.
 - Keys never leave the Jade, and this app stores only public keys.
 
 ## Interface
@@ -194,7 +200,7 @@ that counts to the new value after a sync.
 ## Use
 
 1. Plug in the Jade and turn it on, or start an emulator.
-2. Pick the serial port or emulator address, and the network. Check the Esplora URL.
+2. Pick the serial port or emulator address, and the network. Check the server.
 3. Press "Connect & unlock Jade" and enter the PIN on the Jade.
 4. Press "Sync wallet".
 5. To send, open the Send tab. Enter an address, an amount in BTC, and a
@@ -207,7 +213,8 @@ that counts to the new value after a sync.
 - The Jade must already be set up with a wallet. This app does not create
   or restore a seed on the device.
 - Signing needs a Jade firmware with `sign_psbt`. Recent firmware has it.
-- The Esplora URL must match the network. A wrong server gives a wrong sync.
+- The server must match the network. The app refuses an Electrum server for
+  another network, but an Esplora URL is not checked.
 - `tests/emulator.rs` tests unlock, addresses and signing end to end
   against a running emulator. It is ignored by default; see the
   [emulator page](docs/emulator.md#automated-test). USB serial has no
@@ -218,6 +225,8 @@ that counts to the new value after a sync.
 - `src/main.rs` — egui window and a worker thread that owns the Jade and wallet.
 - `src/jade.rs` — Jade CBOR client over serial or TCP: version, unlock, xpub, address, `sign_psbt`.
 - `src/wallet.rs` — BDK wallet: descriptors, sync, PSBT build, finalize, broadcast.
+- `src/server.rs` — Electrum or Esplora: default servers, URL checks, Electrum client.
+- `src/mempush.rs` — broadcast through mempush.com.
 - `src/timelock.rs` — timelock rules and release time estimates.
 - `src/saved.rs` — saved wallets and descriptor backups.
 - `tests/emulator.rs` — end-to-end test against a Jade emulator.

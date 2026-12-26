@@ -69,6 +69,12 @@ with the network it is for.
 Appears above the list until you save the open wallet. Enter a name and press
 **Save wallet**. Saving writes the fingerprint and timelock to the log.
 
+### Server
+
+Shows the server of the open wallet. **Change server** switches to another
+Electrum or Esplora server: edit it, press **Check**, then **Use this server**.
+This updates the saved wallet and syncs again.
+
 ## Right panel
 
 The right panel is for the Jade.
@@ -88,8 +94,8 @@ addresses from this app.
 - **Jade connection**: two pill buttons, **USB serial** for a real
   device and **Emulator (TCP)** for an [emulated Jade](emulator.md).
   Disabled while connected or busy. The field below depends on it:
-  - **Serial port**: a drop-down with the detected ports and a refresh
-    button. If no port is found, an amber hint tells you to plug in the
+  - **Serial port**: a drop-down with the USB ports that may be a Jade and a refresh
+    button. **Show all serial ports** lists the others too. If no port is found, an amber hint tells you to plug in the
     Jade.
   - **Emulator address**: the `host:port` of the emulator, by default
     `localhost:30121`. A red message explains an invalid address, and
@@ -149,11 +155,12 @@ The settings are fixed once the wallet exists. The steps are:
 
 - **Subaccount**: the `account'` number. The resulting derivation path and
   Jade variant are shown below it.
-- **Esplora server**: the server URL for the selected network, next to a
-  **Check** button. The button asks the written server for its tip height
+- **Server for sync and broadcast**: **Electrum** (the default) or
+  **Esplora**, and its URL for the selected network, above a **Check**
+  button. The button asks the written server for its tip height
   and logs the result, so you can verify the server works before
-  connecting. **Reset to default server** restores the default URL for the
-  network.
+  connecting. **Default** restores the default URL for the
+  chosen type and network.
 
 ### Overview of an open wallet
 
@@ -165,9 +172,9 @@ The settings are fixed once the wallet exists. The steps are:
   note when the wallet is watch-only.
 - **Latest activity** card: the five most recent transactions. The txid and
   an **Explorer** link are on the left; the amount, fee, date and block
-  height or "unconfirmed" are aligned to the right edge.
+  height or "in mempool" are aligned to the right edge.
 - **Wallet details** card: network, address type, timelock (or "no
-  timelock"), master fingerprint, derivation path, Esplora server, and the
+  timelock"), master fingerprint, derivation path, server, and the
   account xpub with **Copy xpub**. A saved wallet shows its xpub without a
   Jade; for a new wallet, it comes from the Jade when you connect. For a
   saved wallet, you can also save it under another name here.
@@ -201,13 +208,17 @@ The settings are fixed once the wallet exists. The steps are:
 
 - **Send Bitcoin** card: a list of outputs, one row per recipient
   with an address field, an amount (BTC) field and a **Max** button
-  that sets the output to 95% of the remaining spendable balance. **Add
+  that sets the output to 95% of the remaining coins for this payment. **Add
   output** adds a row for another recipient, and the × button
-  removes a row. Below the outputs is the fee field in sat/vB,
+  removes a row. Under **Coins to spend**, **Automatic** lets the app pick
+  the coins, and **Choose coins** shows a list to tick: the payment then
+  spends exactly those. **Also spend coins that are still locked** appears
+  when there are any, see
+  [spending locked coins](wallet.md#spending-locked-coins). Next is the fee field in sat/vB,
   defaulting to 0.1, with **0.1** and **1** preset buttons next to
   it. Under the form, the total amount in sat is shown, with red
   validation messages when an output has no address or amount, when
-  the total is not above 0 or exceeds the spendable balance, or when the fee
+  the total is not above 0 or exceeds the coins for this payment, or when the fee
   is outside 0.1–1000 sat/vB. The primary **Build PSBT & sign with
   Jade** button stays
   disabled until the form is valid and no transaction is awaiting a
@@ -216,8 +227,11 @@ The settings are fixed once the wallet exists. The steps are:
 - **Signed — review before broadcast** card (only after signing):
   the txid with a **Copy** button, the list of outputs and the fee
   that were signed, the signed transaction hex in a collapsible
-  section with **Copy hex**, and **Broadcast transaction** and
-  **Discard** buttons. Nothing is broadcast until you press the
+  section with **Copy hex**, and **Broadcast transaction**, **Broadcast
+  with mempush.com** and **Discard** buttons. The second one sends the
+  transaction to the page of the wallet's network on mempush.com, which
+  pushes it to the network by itself. Follow the link to see its state, and
+  sync later to see it in the app. Nothing is broadcast until you press the
   broadcast button.
 
 ### Coins
@@ -236,7 +250,7 @@ first, then the others by release time.
 - **Transactions** card: a **Sync** button (replaced by **Abort
   sync** while a sync runs), then a scrollable list. Each row shows
   the shortened txid on the left, and the amount, the status pill
-  ("block \<height\>" or "unconfirmed"), a **Copy** button and an
+  ("block \<height\>" or "in mempool"), a **Copy** button and an
   **Explorer** link aligned to the right edge. A second, muted line
   under each row shows the fee and the block time (or last-seen time
   for unconfirmed transactions) in UTC. Rows are separated by

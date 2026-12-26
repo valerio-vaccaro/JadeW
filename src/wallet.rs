@@ -1,6 +1,6 @@
 //! BDK wallet: watch-only wallet built from the Jade account xpub, with an
 //! optional timelock on every coin.
-//! Sync and broadcast go through an Esplora server.
+//! Sync and broadcast go through an Electrum or Esplora server.
 
 use anyhow::{anyhow, bail, Context, Result};
 use bdk_esplora::{esplora_client, EsploraExt};
@@ -8,13 +8,15 @@ use bdk_file_store::Store;
 use bdk_wallet::bitcoin::bip32::Xpub;
 use bdk_wallet::bitcoin::hashes::{sha256, Hash};
 use bdk_wallet::bitcoin::{Address, Amount, BlockHash, FeeRate, Network, NetworkKind, OutPoint, Psbt, Transaction, Txid};
-use bdk_wallet::chain::ChainPosition;
+use bdk_wallet::chain::spk_client::SyncRequestBuilder;
+use bdk_wallet::chain::{BlockId, ChainPosition};
 use bdk_wallet::descriptor::calc_checksum;
-use bdk_wallet::{KeychainKind, PersistedWallet, SignOptions, Wallet};
+use bdk_wallet::{KeychainKind, PersistedWallet, SignOptions, Update, Wallet};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use crate::server::{connect_electrum, electrum_broadcast, electrum_median_time, electrum_start_mtp, electrum_tip_height, Backend, ElectrumClient};
 use crate::timelock::{ChainTip, CoinStatus, Confirmation, Need, Timelock};
 pub use crate::timelock::format_unix_time;
 
@@ -52,7 +54,7 @@ impl Net {
     /// Jade firmware only knows mainnet vs testnet at auth time. Testnet v3,
     /// testnet v4 and signet share testnet keys, scripts and `tb1` addresses,
     /// so all three are presented to the Jade as "testnet". The exact chain
-    /// is enforced on our side by BDK chain params and the Esplora server.
+    /// is enforced on our side by BDK chain params and the server.
     /// The Jade must be initialised for test networks (or ALL) to use them.
     pub fn jade_name(&self) -> &'static str {
         match self {
@@ -79,6 +81,17 @@ impl Net {
         match self {
             Net::Mainnet => 0,
             _ => 1,
+        }
+    }
+
+    /// Public Electrum servers with a certificate from a public authority.
+    /// Blockstream runs none for testnet v4 and signet.
+    pub fn default_electrum(&self) -> &'static str {
+        match self {
+            Net::Mainnet => "ssl://electrum.blockstream.info:50002",
+            Net::Testnet3 => "ssl://electrum.blockstream.info:60002",
+            Net::Testnet4 => "ssl://blackie.c3-soft.com:57010",
+            Net::Signet => "ssl://mempool.space:60602",
         }
     }
 
@@ -468,13 +481,24 @@ pub struct Coin {
     pub status: CoinStatus,
 }
 
+/// Which coins a payment may spend.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct CoinChoice {
+    /// Spend exactly these coins. `None` picks coins automatically.
+    pub coins: Option<Vec<OutPoint>>,
+    /// Also allow coins that are still locked. The transaction can be signed
+    /// now, but the network accepts it only after the locks have passed.
+    pub include_locked: bool,
+}
+
 pub type WalletStore = Store<bdk_wallet::ChangeSet>;
 
 pub struct AppWallet {
     pub wallet: PersistedWallet<WalletStore>,
     pub persister: WalletStore,
     pub spec: WalletSpec,
-    pub esplora_url: String,
+    /// Electrum or Esplora, see [`Backend::of`].
+    pub server_url: String,
     /// Chain tip with its median time, read at the last sync.
     tip: Option<ChainTip>,
     /// Block hash of a coin to the MTP of the block before it, where its
@@ -489,7 +513,14 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Parallel requests in each attempt to sync.
+/// Unused addresses to check after the last used one. BDK recognises up to 25
+/// addresses that are not revealed yet, so do not go above that.
+const STOP_GAP: usize = 20;
+
+/// Addresses in one Electrum batch request.
+const ELECTRUM_BATCH: usize = 20;
+
+/// Parallel requests in each attempt to sync with Esplora.
 const SYNC_PARALLEL: [usize; 3] = [20, 5, 2];
 
 /// Run `fetch` with the number of parallel requests to use. The Esplora
@@ -614,7 +645,7 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 impl AppWallet {
-    pub fn load_or_create(spec: WalletSpec, esplora_url: &str) -> Result<Self> {
+    pub fn load_or_create(spec: WalletSpec, server_url: &str) -> Result<Self> {
         let (external, internal) = spec.descriptors();
         let net = spec.net;
         let file = data_dir()?.join(format!("wallet-{}.db", spec.default_name()));
@@ -638,28 +669,28 @@ impl AppWallet {
             wallet,
             persister,
             spec,
-            esplora_url: esplora_url.to_string(),
+            server_url: server_url.to_string(),
             tip: None,
             start_mtps: HashMap::new(),
         })
     }
 
     fn esplora_client(&self) -> Result<esplora_client::BlockingClient> {
-        validate_esplora_url(&self.esplora_url)?;
+        validate_esplora_url(&self.server_url)?;
         // Bound each request: sync batches wait for every request in
         // the batch, so one hung connection would otherwise stall
         // the whole sync indefinitely (the default is no timeout).
-        let client = esplora_client::Builder::new(&self.esplora_url)
+        let client = esplora_client::Builder::new(&self.server_url)
             .timeout(30)
             .build_blocking();
         Ok(client)
     }
 
-    /// Sync with Esplora.
+    /// Sync with the wallet's server.
     ///
     /// `progress` receives stage lines for the log (tip height, scan start,
     /// applied, elapsed). `cancelled` is checked before the scan and again
-    /// before the result is applied: the Esplora library call itself is one
+    /// before the result is applied: the library call itself is one
     /// blocking batch and cannot be interrupted mid-flight, but a cancelled
     /// sync never applies or persists a half-fetched update, and the worker
     /// stops as soon as the current batch returns.
@@ -675,10 +706,25 @@ impl AppWallet {
         if cancelled.load(Ordering::SeqCst) {
             bail!("sync cancelled");
         }
-        match esplora_tip_height(&self.esplora_url) {
+        let backend = Backend::of(&self.server_url)?;
+        let name = backend.display();
+        let electrum = match backend {
+            Backend::Electrum => {
+                let client = connect_electrum(&self.server_url, self.spec.net)?;
+                // Transactions never change: do not download them again.
+                client.populate_tx_cache(self.wallet.tx_graph().full_txs().map(|tx| tx.tx));
+                Some(client)
+            }
+            Backend::Esplora => None,
+        };
+        let tip = match &electrum {
+            Some(client) => electrum_tip_height(client),
+            None => esplora_tip_height(&self.server_url),
+        };
+        match tip {
             Ok(tip) => progress(format!(
-                "Esplora {} reachable, tip height {tip} ({}s)",
-                self.esplora_url,
+                "{name} server {} reachable, tip height {tip} ({}s)",
+                self.server_url,
                 elapsed(started)
             )),
             Err(e) => progress(format!(
@@ -686,8 +732,7 @@ impl AppWallet {
             )),
         }
 
-        let client = self.esplora_client()?;
-        // Scripts are fetched in batches of this many concurrent
+        // Esplora scripts are fetched in batches of this many concurrent
         // requests (one thread each in the blocking client), and a
         // batch takes as long as its slowest request. 20 keeps the
         // number of sequential batches low (a first sync checks about
@@ -695,21 +740,34 @@ impl AppWallet {
         // changing the total number of requests to the server. Retries
         // after a connection problem use fewer, see `fetch_with_retry`.
         const PARALLEL: usize = SYNC_PARALLEL[0];
-        const STOP_GAP: usize = 20;
+        let requests = match backend {
+            Backend::Electrum => format!("{ELECTRUM_BATCH} addresses per request"),
+            Backend::Esplora => format!("{PARALLEL} parallel requests"),
+        };
         let ext_before = self.revealed_count(KeychainKind::External);
         let int_before = self.revealed_count(KeychainKind::Internal);
         // First sync (no checkpoint yet) does a full scan, later ones a cheap sync.
         let full_scan = self.wallet.latest_checkpoint().height() == 0;
         if full_scan {
             progress(format!(
-                "Full scan: checking external addresses 0..{} and change addresses 0..{} (stop gap {STOP_GAP} unused per branch, {PARALLEL} parallel requests)…",
+                "Full scan: checking external addresses 0..{} and change addresses 0..{} (stop gap {STOP_GAP} unused per branch, {requests})…",
                 ext_before + STOP_GAP as u32,
                 int_before + STOP_GAP as u32
             ));
-            let update = fetch_with_retry(cancelled, progress, |parallel| {
-                client.full_scan(self.wallet.start_full_scan().build(), STOP_GAP, parallel)
-            })
-            .context("Esplora full scan failed")?;
+            let update: Result<Update> = match &electrum {
+                Some(client) => client
+                    .full_scan(self.wallet.start_full_scan(), STOP_GAP, ELECTRUM_BATCH, false)
+                    .map_err(Into::into)
+                    .and_then(|response| self.with_spent_outputs(client, response.into())),
+                None => {
+                    let client = self.esplora_client()?;
+                    fetch_with_retry(cancelled, progress, |parallel| {
+                        client.full_scan(self.wallet.start_full_scan().build(), STOP_GAP, parallel)
+                    })
+                    .map(Into::into)
+                }
+            };
+            let update = update.with_context(|| format!("{name} full scan failed"))?;
             if cancelled.load(Ordering::SeqCst) {
                 bail!("sync cancelled");
             }
@@ -719,12 +777,24 @@ impl AppWallet {
                 .context("applying scan update")?;
         } else {
             progress(format!(
-                "Syncing revealed addresses only: external 0..{ext_before}, change 0..{int_before} ({PARALLEL} parallel requests)…"
+                "Syncing used and next addresses: external 0..{}, change 0..{} ({requests})…",
+                ext_before + STOP_GAP as u32,
+                int_before + STOP_GAP as u32
             ));
-            let update = fetch_with_retry(cancelled, progress, |parallel| {
-                client.sync(self.wallet.start_sync_with_revealed_spks().build(), parallel)
-            })
-            .context("Esplora sync failed")?;
+            let update: Result<Update> = match &electrum {
+                Some(client) => client
+                    .sync(self.sync_request(), ELECTRUM_BATCH, false)
+                    .map_err(Into::into)
+                    .and_then(|response| self.with_spent_outputs(client, response.into())),
+                None => {
+                    let client = self.esplora_client()?;
+                    fetch_with_retry(cancelled, progress, |parallel| {
+                        client.sync(self.sync_request().build(), parallel)
+                    })
+                    .map(Into::into)
+                }
+            };
+            let update = update.with_context(|| format!("{name} sync failed"))?;
             if cancelled.load(Ordering::SeqCst) {
                 bail!("sync cancelled");
             }
@@ -749,21 +819,52 @@ impl AppWallet {
                 int_after + STOP_GAP as u32,
             )
         } else {
-            (ext_before, int_before)
+            (ext_before + STOP_GAP as u32, int_before + STOP_GAP as u32)
         };
         progress(format!(
             "Checked addresses: external 0..{ext_end} ({ext_after} revealed), change 0..{int_end} ({int_after} revealed)"
         ));
-        if let Err(e) = self.refresh_chain_times() {
+        if let Err(e) = self.refresh_chain_times(electrum.as_ref()) {
             progress(format!("Warning: could not read block times ({e:#}); time-locked coins stay locked and estimates are rough"));
         }
         progress(format!("Sync applied and saved ({}s total)", elapsed(started)));
         Ok(())
     }
 
+    /// Everything to check in a normal sync: the revealed addresses, and the
+    /// next ones too, because the Receive tab shows addresses before they are
+    /// revealed. A payment to them would otherwise stay invisible.
+    fn sync_request(&self) -> SyncRequestBuilder<(KeychainKind, u32)> {
+        let next = [KeychainKind::External, KeychainKind::Internal].into_iter().flat_map(|keychain| {
+            let start = self.revealed_count(keychain);
+            (start..start + STOP_GAP as u32)
+                .map(move |i| ((keychain, i), self.wallet.peek_address(keychain, i).script_pubkey()))
+        });
+        self.wallet.start_sync_with_revealed_spks().spks_with_indexes(next)
+    }
+
+    /// Add the outputs that new transactions spend, which are needed to show
+    /// fees. BDK can do this too, but downloads all of them at every sync.
+    fn with_spent_outputs(&self, client: &ElectrumClient, mut update: Update) -> Result<Update> {
+        for tx in update.tx_update.txs.iter().filter(|tx| !tx.is_coinbase()) {
+            for spent in tx.input.iter().map(|input| input.previous_output) {
+                if self.wallet.tx_graph().get_txout(spent).is_some() {
+                    continue;
+                }
+                let parent = client.fetch_tx(spent.txid)?;
+                let output = parent
+                    .output
+                    .get(spent.vout as usize)
+                    .ok_or_else(|| anyhow!("server sent a wrong transaction for {}", spent.txid))?;
+                update.tx_update.txouts.insert(spent, output.clone());
+            }
+        }
+        Ok(update)
+    }
+
     /// Read the tip's median time, and where the relative time lock of each
     /// coin starts. Other wallets skip the network requests.
-    fn refresh_chain_times(&mut self) -> Result<()> {
+    fn refresh_chain_times(&mut self, electrum: Option<&ElectrumClient>) -> Result<()> {
         self.tip = None;
         let height = self.wallet.latest_checkpoint().height();
         let time_based = matches!(
@@ -774,29 +875,41 @@ impl AppWallet {
             self.tip = Some(ChainTip { height, mtp: None, seen_at: unix_now() });
             return Ok(());
         }
-        let hash = esplora_get(&self.esplora_url, "blocks/tip/hash")?;
-        let tip = esplora_block(&self.esplora_url, hash.trim())?;
-        self.tip = Some(ChainTip { height: tip.height, mtp: Some(tip.mediantime), seen_at: unix_now() });
+        let (height, mtp) = match electrum {
+            Some(client) => (height, electrum_median_time(client, height)?),
+            None => {
+                let hash = esplora_get(&self.server_url, "blocks/tip/hash")?;
+                let tip = esplora_block(&self.server_url, hash.trim())?;
+                (tip.height, tip.mediantime)
+            }
+        };
+        self.tip = Some(ChainTip { height, mtp: Some(mtp), seen_at: unix_now() });
         if !matches!(self.spec.timelock, Some(Timelock::RelativeTime(_))) {
             return Ok(());
         }
         // Coins that count as spendable with the later block time do not need
         // the exact start.
-        let blocks: HashSet<BlockHash> = self
+        let blocks: HashSet<BlockId> = self
             .wallet
             .list_unspent()
             .zip(self.coins())
             .filter(|(_, coin)| !coin.status.is_spendable())
             .filter_map(|(utxo, _)| match utxo.chain_position {
-                ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.hash),
+                ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id),
                 _ => None,
             })
-            .filter(|hash| !self.start_mtps.contains_key(hash))
+            .filter(|block| !self.start_mtps.contains_key(&block.hash))
             .collect();
-        for hash in blocks {
-            let block = esplora_block(&self.esplora_url, &hash.to_string())?;
+        for BlockId { height, hash } in blocks {
+            if let Some(client) = electrum {
+                if let Some(start) = electrum_start_mtp(client, height, hash)? {
+                    self.start_mtps.insert(hash, start);
+                }
+                continue;
+            }
+            let block = esplora_block(&self.server_url, &hash.to_string())?;
             if let Some(previous) = block.previousblockhash {
-                let start = esplora_block(&self.esplora_url, &previous)?.mediantime;
+                let start = esplora_block(&self.server_url, &previous)?.mediantime;
                 self.start_mtps.insert(hash, start);
             }
         }
@@ -913,8 +1026,10 @@ impl AppWallet {
     /// sats, block time / last-seen time as a Unix timestamp). Fee and
     /// time are `None` when BDK cannot determine them (for example a
     /// coinbase input BDK has not seen, or a conflicting transaction).
+    /// Newest first, starting with those that wait in the mempool.
     pub fn transactions(&self) -> Vec<(String, i64, Option<u64>, Option<u64>, Option<u64>)> {
-        self.wallet
+        let mut txs: Vec<_> = self
+            .wallet
             .transactions()
             .map(|tx| {
                 let (sent, received) = self.wallet.sent_and_received(&tx.tx_node.tx);
@@ -936,17 +1051,21 @@ impl AppWallet {
                 };
                 (tx.tx_node.txid.to_string(), net, height, fee, time)
             })
-            .collect()
+            .collect();
+        txs.sort_by_key(|(_, _, height, _, time)| std::cmp::Reverse((height.unwrap_or(u64::MAX), *time)));
+        txs
     }
 
     /// Build an unsigned PSBT for the Jade to sign, with one output
     /// per `(address, amount_sat)` recipient. `fee_sat_vb` may be
     /// fractional (for example 0.1 sat/vB); it is converted to
-    /// sat/kwu, rounded to the nearest integer.
+    /// sat/kwu, rounded to the nearest integer. Automatic coin choice takes
+    /// locked coins only if they are allowed and the others are not enough.
     pub fn build_psbt(
         &mut self,
         recipients: &[(String, u64)],
         fee_sat_vb: f32,
+        choice: &CoinChoice,
     ) -> Result<Psbt> {
         if recipients.is_empty() {
             bail!("no recipients");
@@ -958,32 +1077,62 @@ impl AppWallet {
         let fee_rate = FeeRate::from_sat_per_kwu(sat_per_kwu);
         let (locked, open): (Vec<Coin>, Vec<Coin>) =
             self.coins().into_iter().partition(|c| !c.status.is_spendable());
+        let open_and_locked: Vec<(OutPoint, u64)> =
+            open.iter().chain(&locked).map(|c| (c.outpoint, c.sat)).collect();
         let total = |coins: &[Coin]| coins.iter().map(|c| c.sat).sum::<u64>();
         let funds = format!(
             "building transaction ({} sat spendable, {} sat locked)",
             total(&open),
             total(&locked)
         );
-        let mut builder = self.wallet.build_tx();
-        // BDK does not know which coins are still timelocked.
-        builder.unspendable(locked.iter().map(|c| c.outpoint).collect());
+        let mut outputs = Vec::new();
         for (to_address, amount_sat) in recipients {
             let address = Address::from_str(to_address)
                 .with_context(|| format!("invalid destination address: {to_address}"))?
                 .require_network(self.spec.net.bdk_network())
                 .context("destination address is for the wrong network")?;
-            builder.add_recipient(address.script_pubkey(), Amount::from_sat(*amount_sat));
+            outputs.push((address.script_pubkey(), Amount::from_sat(*amount_sat)));
         }
-        builder.fee_rate(fee_rate);
-        let psbt = builder.finish().context(funds)?;
-        Ok(psbt)
+        // BDK does not know which coins are still timelocked.
+        let locked: Vec<OutPoint> = locked.iter().map(|c| c.outpoint).collect();
+        if let Some(coins) = &choice.coins {
+            if coins.is_empty() {
+                bail!("no coins selected");
+            }
+            if !choice.include_locked && coins.iter().any(|c| locked.contains(c)) {
+                bail!("a selected coin is still locked");
+            }
+            let mut builder = self.wallet.build_tx();
+            builder.add_utxos(coins).context("a selected coin is not in the wallet anymore")?;
+            builder.manually_selected_only().set_recipients(outputs).fee_rate(fee_rate);
+            let sat: u64 = open_and_locked.iter().filter(|(c, _)| coins.contains(c)).map(|(_, sat)| sat).sum();
+            return builder.finish().with_context(|| format!("building transaction ({sat} sat in the selected coins)"));
+        }
+        let mut builder = self.wallet.build_tx();
+        builder.unspendable(locked.clone()).set_recipients(outputs.clone()).fee_rate(fee_rate);
+        let result = builder.finish();
+        if result.is_ok() || !choice.include_locked || locked.is_empty() {
+            return result.context(funds);
+        }
+        let mut builder = self.wallet.build_tx();
+        builder.set_recipients(outputs).fee_rate(fee_rate);
+        builder.finish().context(funds)
+    }
+
+    /// The coins spent by `tx` that are still locked.
+    pub fn locked_inputs(&self, tx: &Transaction) -> Vec<Coin> {
+        let spent: HashSet<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        self.coins()
+            .into_iter()
+            .filter(|c| spent.contains(&c.outpoint) && !c.status.is_spendable())
+            .collect()
     }
 
     /// Finalize a Jade-signed PSBT and extract the final transaction.
     pub fn finalize(&self, mut signed_psbt: Psbt) -> Result<Transaction> {
         // BDK compares every lock with a block height, which is wrong for time
-        // locks. `build_psbt` already left out coins that are still locked and
-        // the network checks again, so let BDK assume that locks have passed.
+        // locks. `build_psbt` uses locked coins only on request and the network
+        // checks every lock, so let BDK assume that locks have passed.
         let options = SignOptions { assume_height: Some(u32::MAX), ..Default::default() };
         let complete = self
             .wallet
@@ -997,9 +1146,23 @@ impl AppWallet {
             .context("extracting final transaction")
     }
 
-    pub fn broadcast(&self, tx: &Transaction) -> Result<String> {
-        let client = self.esplora_client()?;
-        client.broadcast(tx).context("broadcast failed")?;
+    /// The transaction is already out, so a failure to save it is not an
+    /// error: the next sync finds it again.
+    fn record_broadcast(&mut self, tx: &Transaction) {
+        self.wallet.apply_unconfirmed_txs([(tx.clone(), unix_now())]);
+        let _ = self.wallet.persist(&mut self.persister);
+    }
+
+    /// Broadcast, and show the transaction at once instead of after a sync.
+    pub fn broadcast(&mut self, tx: &Transaction) -> Result<String> {
+        match Backend::of(&self.server_url)? {
+            Backend::Electrum => {
+                let client = connect_electrum(&self.server_url, self.spec.net)?;
+                electrum_broadcast(&client, tx).context("broadcast failed")?;
+            }
+            Backend::Esplora => self.esplora_client()?.broadcast(tx).context("broadcast failed")?,
+        }
+        self.record_broadcast(tx);
         Ok(tx.compute_txid().to_string())
     }
 }
@@ -1112,7 +1275,7 @@ mod tests {
             wallet,
             persister,
             spec,
-            esplora_url: String::new(),
+            server_url: String::new(),
             tip: Some(ChainTip { height: 111, mtp: tip_mtp, seen_at: 1_000_000 }),
             start_mtps: HashMap::new(),
         }
@@ -1142,21 +1305,95 @@ mod tests {
     }
 
     #[test]
+    fn mempool_transactions_are_found_and_listed_first() {
+        let mut w = funded(None, None);
+        // The Receive tab shows this address, but it is not revealed.
+        let index = w.next_unused_index();
+        assert!(!w.is_revealed(index));
+        let script = w.wallet.peek_address(KeychainKind::External, index).script_pubkey();
+        let mut request = w.sync_request().build();
+        assert!(request.iter_spks().any(|spk| spk == script));
+
+        let mut tx = Transaction::clone(&w.wallet.transactions().next().unwrap().tx_node.tx);
+        tx.input[0].previous_output = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        tx.output[0].value = Amount::from_sat(1_234);
+        tx.output[0].script_pubkey = script;
+        w.record_broadcast(&tx);
+        assert!(w.is_revealed(index), "a used address must not be offered again");
+        let txs = w.transactions();
+        assert_eq!(txs.iter().map(|t| t.2).collect::<Vec<_>>(), [None, Some(105), Some(100)]);
+        assert_eq!((txs[0].0.as_str(), txs[0].1), (tx.compute_txid().to_string().as_str(), 1_234));
+        assert_eq!(w.balance().to_sat(), 121_234);
+    }
+
+    #[test]
     fn locked_coins_are_never_selected() {
         let to = signet_spec(None).first_address().unwrap();
         let mut w = funded(Some(Timelock::RelativeBlocks(10)), None);
-        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0).unwrap();
+        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0, &CoinChoice::default()).unwrap();
         assert_eq!(psbt.unsigned_tx.input.len(), 1);
         assert_eq!(psbt.inputs[0].witness_utxo.as_ref().unwrap().value.to_sat(), 50_000);
         assert_eq!(psbt.unsigned_tx.input[0].sequence.to_consensus_u32(), 10);
-        let err = w.build_psbt(&[(to.clone(), 60_000)], 1.0).unwrap_err();
+        let err = w.build_psbt(&[(to.clone(), 60_000)], 1.0, &CoinChoice::default()).unwrap_err();
         assert!(format!("{err:#}").contains("70000 sat locked"), "{err:#}");
 
         let mut w = funded(Some(Timelock::AbsoluteTime(1_800_000_000)), Some(1_800_000_001));
-        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0).unwrap();
+        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0, &CoinChoice::default()).unwrap();
         assert_eq!(psbt.unsigned_tx.lock_time.to_consensus_u32(), 1_800_000_000);
         // An unsigned transaction must not pass as final.
         assert!(w.finalize(psbt).is_err());
+    }
+
+    #[test]
+    fn locked_coins_are_spent_only_on_request() {
+        let to = signet_spec(None).first_address().unwrap();
+        let allow = CoinChoice { include_locked: true, ..Default::default() };
+        let mut w = funded(Some(Timelock::RelativeBlocks(10)), None);
+        // The open coin is enough, so the locked one stays.
+        let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0, &allow).unwrap();
+        assert!(w.locked_inputs(&psbt.unsigned_tx).is_empty());
+        let psbt = w.build_psbt(&[(to.clone(), 100_000)], 1.0, &allow).unwrap();
+        assert_eq!(psbt.unsigned_tx.input.len(), 2);
+        assert!(psbt.unsigned_tx.input.iter().all(|i| i.sequence.to_consensus_u32() == 10));
+        assert_eq!(w.locked_inputs(&psbt.unsigned_tx).iter().map(|c| c.sat).collect::<Vec<_>>(), [70_000]);
+
+        // An absolute lock ends up in the transaction itself.
+        for lock in [500, 1_800_000_000] {
+            let timelock = if lock == 500 { Timelock::AbsoluteHeight(500) } else { Timelock::AbsoluteTime(lock) };
+            let mut w = funded(Some(timelock), None);
+            assert!(w.build_psbt(&[(to.clone(), 20_000)], 1.0, &CoinChoice::default()).is_err());
+            let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0, &allow).unwrap();
+            assert_eq!(psbt.unsigned_tx.lock_time.to_consensus_u32(), lock);
+            assert!(psbt.unsigned_tx.input.iter().all(|i| i.sequence.enables_absolute_lock_time()));
+        }
+    }
+
+    #[test]
+    fn selected_coins_are_spent_exactly() {
+        let to = signet_spec(None).first_address().unwrap();
+        let mut w = funded(None, None);
+        for coin in w.coins() {
+            let choice = CoinChoice { coins: Some(vec![coin.outpoint]), include_locked: false };
+            let psbt = w.build_psbt(&[(to.clone(), 20_000)], 1.0, &choice).unwrap();
+            let spent: Vec<_> = psbt.unsigned_tx.input.iter().map(|i| i.previous_output).collect();
+            assert_eq!(spent, [coin.outpoint]);
+            // Never tops up from coins that were not selected.
+            let err = w.build_psbt(&[(to.clone(), 90_000)], 1.0, &choice).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("{} sat in the selected", coin.sat)), "{err:#}");
+        }
+        let all: Vec<_> = w.coins().iter().map(|c| c.outpoint).collect();
+        let both = CoinChoice { coins: Some(all), include_locked: false };
+        assert_eq!(w.build_psbt(&[(to.clone(), 1_000)], 1.0, &both).unwrap().unsigned_tx.input.len(), 2);
+        let none = CoinChoice { coins: Some(vec![]), include_locked: true };
+        assert!(w.build_psbt(&[(to.clone(), 1_000)], 1.0, &none).is_err());
+
+        let mut w = funded(Some(Timelock::RelativeBlocks(10)), None);
+        let locked = w.coins().into_iter().find(|c| !c.status.is_spendable()).unwrap().outpoint;
+        let mut choice = CoinChoice { coins: Some(vec![locked]), include_locked: false };
+        assert!(w.build_psbt(&[(to.clone(), 1_000)], 1.0, &choice).is_err());
+        choice.include_locked = true;
+        let psbt = w.build_psbt(&[(to, 1_000)], 1.0, &choice).unwrap();
+        assert_eq!(w.locked_inputs(&psbt.unsigned_tx).len(), 1);
     }
 
     #[test]
@@ -1267,6 +1504,56 @@ mod tests {
             tip_height_url("https://mempool.space/signet/api/"),
             "https://mempool.space/signet/api/blocks/tip/height"
         );
+    }
+
+    /// Both backends must agree on the balance, fees and block times.
+    #[test]
+    #[ignore = "needs public servers"]
+    fn electrum_and_esplora_give_the_same_wallet() {
+        let sync = |url: &str| {
+            let mut w = funded(None, None);
+            // Account 2 of the well-known test phrase "abandon … about": it has
+            // some history, but not hundreds of transactions.
+            w.spec.net = Net::Testnet3;
+            w.spec.account = 2;
+            w.spec.xpub = "tpubDC8msFGeGuwnQ8VZgpg4cMgT311TvHzKTEqpgbScZgPVW51JnTJm6dPUVU6q6KiBNoAydst8U2FLJw3QGWXvtEUBiEuzAMuthW7tFEh7EiW".into();
+            let file = std::env::temp_dir().join(format!(
+                "jadew-live-{}-{:?}.db", std::process::id(), std::thread::current().id()));
+            let _ = std::fs::remove_file(&file);
+            w.persister = Store::open_or_create_new(b"JADEWALLET", &file).unwrap();
+            let _ = std::fs::remove_file(&file);
+            let (external, internal) = w.spec.descriptors();
+            w.wallet = Wallet::create(external, internal)
+                .network(Network::Testnet)
+                .create_wallet(&mut w.persister)
+                .unwrap();
+            w.server_url = url.into();
+            let go = std::sync::atomic::AtomicBool::new(false);
+            // A full scan, then a sync of the revealed addresses.
+            for _ in 0..2 {
+                w.sync(&go, &mut |line| {
+                    println!("{line}");
+                    assert!(!line.starts_with("Warning"), "{line}");
+                })
+                .unwrap();
+            }
+            w
+        };
+        let (electrum, esplora) = std::thread::scope(|scope| {
+            let electrum = scope.spawn(|| sync(Net::Testnet3.default_electrum()));
+            let esplora = scope.spawn(|| sync("https://blockstream.info/testnet/api"));
+            (electrum.join().unwrap(), esplora.join().unwrap())
+        });
+        println!("{} sat, {} transactions", electrum.balance().to_sat(), electrum.transactions().len());
+        assert_eq!(electrum.balance(), esplora.balance());
+        assert_eq!(electrum.transactions(), esplora.transactions());
+        // The same block must give the same median time.
+        let client = connect_electrum(Net::Testnet3.default_electrum(), Net::Testnet3).unwrap();
+        let base = "https://blockstream.info/testnet/api";
+        let hash = esplora_get(base, "block-height/2500000").unwrap();
+        let expected = esplora_block(base, hash.trim()).unwrap().mediantime;
+        assert_eq!(electrum_median_time(&client, 2_500_000).unwrap(), expected);
+        assert!(connect_electrum(Net::Testnet3.default_electrum(), Net::Mainnet).is_err());
     }
 
     #[test]

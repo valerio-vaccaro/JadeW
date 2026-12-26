@@ -6,6 +6,8 @@
 //! does not accept binary-only crates.
 
 pub mod jade;
+pub mod mempush;
 pub mod saved;
+pub mod server;
 pub mod timelock;
 pub mod wallet;

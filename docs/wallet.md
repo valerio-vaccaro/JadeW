@@ -9,20 +9,25 @@ see the [interface page](interface.md).
 
 ## Networks
 
-| Network | BDK network | Jade network | Default Esplora server |
-| --- | --- | --- | --- |
-| Mainnet | `Bitcoin` | `mainnet` | `https://mempool.space/api` |
-| Testnet v3 | `Testnet` | `testnet` | `https://mempool.space/testnet/api` |
-| Testnet v4 | `Testnet4` | `testnet` | `https://mempool.space/testnet4/api` |
-| Signet | `Signet` | `testnet` | `https://mempool.space/signet/api` |
+| Network | BDK network | Jade network | Default Electrum server | Default Esplora server |
+| --- | --- | --- | --- | --- |
+| Mainnet | `Bitcoin` | `mainnet` | `ssl://electrum.blockstream.info:50002` | `https://mempool.space/api` |
+| Testnet v3 | `Testnet` | `testnet` | `ssl://electrum.blockstream.info:60002` | `https://mempool.space/testnet/api` |
+| Testnet v4 | `Testnet4` | `testnet` | `ssl://blackie.c3-soft.com:57010` | `https://mempool.space/testnet4/api` |
+| Signet | `Signet` | `testnet` | `ssl://mempool.space:60602` | `https://mempool.space/signet/api` |
 
 Jade firmware only knows mainnet and testnet, so testnet v3, testnet
 v4 and signet all use Jade `testnet`. They share testnet keys and
-`tb1` addresses. BDK and the Esplora server keep the three chains
+`tb1` addresses. BDK and the server keep the three chains
 apart, and each one gets its own wallet file. The Jade must allow
-test networks for the last three. You can edit the Esplora server per
-network under **Add new wallet**, **Advanced**, in the left panel. Close the open
-wallet first.
+test networks for the last three. 
+The app uses an Electrum server by default. To choose Esplora or another URL,
+open **Advanced** under **Add new wallet**, or **Change server** in the left
+panel while a wallet is open. A saved wallet remembers its server.
+
+Electrum URLs look like `ssl://host:50002`. The server needs a certificate
+from a public authority: self-signed ones are refused. `tcp://` works only
+for a server on `localhost`, for example `tcp://localhost:50001`.
 
 ## Address types and subaccounts
 
@@ -85,11 +90,23 @@ Things to know first:
 
 The **Coins** tab lists every UTXO as *spendable*, *locked*, or *lock not
 started* (a relative lock on an unconfirmed coin). Locked coins show what
-they wait for and an estimated release time. Send never picks a locked coin.
+they wait for and an estimated release time. Send picks a
+locked coin only if you allow it.
 
 Release times are estimates from the last sync, at 10 minutes per block. Time
 locks follow the median time of the last 11 blocks, not the clock, so they
 open about one hour after the time you set.
+
+### Spending locked coins
+
+Tick **Also spend coins that are still locked** in the Send tab to sign a
+payment before the lock has passed. This does not break the lock: the network
+refuses the transaction until then. Automatic selection uses locked coins only
+when the others are not enough.
+
+The app does not store the signed transaction. Copy its hex and broadcast it
+after the release time, or give it to mempush.com, which keeps trying. If you spend
+one of its coins in another payment first, it becomes invalid.
 
 ## Descriptor backup
 
@@ -112,7 +129,7 @@ recovery phrase.
 
 1. Plug in the Jade and turn it on, or start an
    [emulator](emulator.md).
-2. Pick the serial port or emulator address, and the network. Check the Esplora URL.
+2. Pick the serial port or emulator address, and the network. Check the server.
 3. Press "Connect & unlock Jade" and enter the PIN on the Jade.
 4. The wallet syncs automatically on connect. Press "Sync wallet"
    any time to sync again, or "Abort sync" while a sync runs to
@@ -124,13 +141,15 @@ recovery phrase.
    "Build PSBT & sign with Jade" and confirm on the Jade. The Jade
    screen shows every output and the fee before signing.
 6. Check the signed transaction, then press "Broadcast transaction".
+   "Broadcast with mempush.com" uses that site instead of your server.
 
 ## Security
 
 Fixed in this app:
 
-- PIN server and Esplora URLs must be HTTPS. Plain HTTP is allowed
-  only for localhost. Onion PIN URLs are skipped, because there is
+- PIN server and Esplora URLs must be HTTPS, and Electrum servers must
+  use `ssl://` with a valid certificate. Plain HTTP and `tcp://` are
+  allowed only for localhost. Onion PIN URLs are skipped, because there is
   no Tor here, and the default HTTPS PIN server is used instead.
 - PIN server replies are never written to the log or into error text.
 - The wallet folder `~/.jade-wallet` is set to owner-only (`0700`)
@@ -148,8 +167,8 @@ Still true by design:
 - The TCP connection is for [emulators](emulator.md). It is neither
   encrypted nor authenticated, and an emulator has no secure hardware.
   Do not use it with real funds.
-- The Esplora server sees your addresses and can lie about balances.
-  Use a server you trust, or your own Esplora on localhost.
+- The Electrum or Esplora server sees your addresses and can lie about balances.
+  Use a server you trust, or your own on localhost.
 - Keys never leave the Jade, and this app stores only public keys.
 
 ## Notes and limits
@@ -160,5 +179,5 @@ Still true by design:
   create or restore a seed on the device.
 - Signing needs a Jade firmware with `sign_psbt`. Recent firmware
   has it.
-- The Esplora URL must match the network. A wrong server gives a
-  wrong sync.
+- The server must match the network. The app refuses an Electrum
+  server for another network, but an Esplora URL is not checked.

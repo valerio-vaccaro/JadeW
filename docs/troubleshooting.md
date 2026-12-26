@@ -9,7 +9,8 @@ red.
 ## Connection
 
 **No serial port is listed.** Use a USB cable that carries data, turn the
-Jade on, and press the refresh button next to the list.
+Jade on, and press the refresh button next to the list. The list has only USB
+devices with the id of a Jade. For other hardware, tick **Show all serial ports**.
 
 **`failed to open serial port`, permission denied.** On Linux, add your user
 to the `dialout` group, then log out and back in:
@@ -29,13 +30,12 @@ For emulator problems, see [Emulator](emulator.md#problems).
 
 ## Sync
 
-**`Esplora sync failed` or `Esplora full scan failed … the timeout of the request was reached`.**
-The Esplora server took more than 30 seconds to answer. Public servers can
-be slow or limit requests. The app tries three times, with fewer requests at
-once each time. If that is not enough, press **Sync wallet** to try again, or use
-another server: press **Disconnect**, then **Add new wallet**. Pick the same
-settings, change the URL under **Advanced**, press **Check**, and connect again. Public
-alternatives run by Blockstream:
+**`Electrum sync failed`, `Esplora sync failed` or `cannot connect to Electrum server`.**
+The server is down, or took more than 30 seconds to answer. Public servers can
+be slow or limit requests. Press **Sync wallet** to try again, or use another
+server: open **Change server** in the left panel, choose
+**Electrum** or **Esplora**, edit the URL, press **Check**, then **Use this
+server**. Public Esplora alternatives run by Blockstream:
 
 | Network | URL |
 | --- | --- |
@@ -43,11 +43,19 @@ alternatives run by Blockstream:
 | Testnet v3 | `https://blockstream.info/testnet/api` |
 | Signet | `https://blockstream.info/signet/api` |
 
-**The Esplora URL is refused.** It must use HTTPS. Plain HTTP works only for
-a server on `localhost`.
+**The first sync with Electrum is slow.** The app asks for transactions one by
+one, so a wallet with hundreds of them takes minutes. Esplora can be
+faster for such a wallet.
+
+**The server URL is refused.** Esplora must use HTTPS and Electrum must use
+`ssl://host:port`. Plain HTTP and `tcp://` work only for a server on `localhost`.
+
+**The Electrum server's certificate is refused.** Self-signed certificates are
+not accepted. Use a server with a certificate from a public authority, or reach
+your own server through `localhost`, for example with an SSH tunnel.
 
 **The balance is wrong or zero.** Check that the network, address type and
-subaccount are those of the wallet you expect, and that the Esplora URL is
+subaccount are those of the wallet you expect, and that the server is
 for the same network.
 
 ## Signing

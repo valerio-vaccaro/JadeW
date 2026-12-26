@@ -3,7 +3,7 @@ layout: page
 title: Install
 ---
 
-Current version: 0.1.1.
+Current version: 0.1.2.
 
 ## Download a binary
 
@@ -95,7 +95,7 @@ Useful variations:
 
 ## Install from crates.io
 
-Once version 0.1.1 is published on crates.io, this is enough:
+Once version 0.1.2 is published on crates.io, this is enough:
 
 ```sh
 cargo install jade-wallet --locked

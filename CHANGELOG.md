@@ -3,6 +3,34 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-26
+
+### Added
+
+- Sync and broadcast through an Electrum server, next to the Esplora API.
+- **Change server** in the left panel switches an open wallet to another
+  Electrum or Esplora server, and updates the saved wallet.
+- Transactions in the mempool are listed first and marked **in mempool**. The
+  balance card shows how many there are and their amount. A transaction that
+  you broadcast appears at once, without a sync.
+- **Broadcast with mempush.com** gives a signed transaction to
+  [mempush.com](https://mempush.com), on the page of the wallet's network.
+- **Choose coins** in the Send tab selects the coins of a payment by hand.
+- **Also spend coins that are still locked** signs a payment before its
+  timelock has passed. The network accepts it only after that.
+
+### Changed
+
+- New wallets use an Electrum server by default. Wallets that are already saved
+  keep their Esplora server until you change it.
+- The serial port list shows only USB devices that may be a Jade. **Show all
+  serial ports** lists the others too.
+
+### Fixed
+
+- A sync now finds payments, also unconfirmed ones, to the addresses shown on
+  the Receive tab before they are revealed. It checks the next 20 addresses.
+
 ## [0.1.1] - 2026-12-23
 
 ### Added
@@ -74,6 +102,7 @@ First release.
   outputs, and broadcast.
 - Demo mode with sample data (`--demo`).
 
+[0.1.2]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.2
 [0.1.1]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.1
 [0.1.0]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.0
 [0.0.1]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.0.1
