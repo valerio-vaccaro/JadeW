@@ -1,7 +1,10 @@
 # Jade Wallet
 
+> [!WARNING]
+> **Research & testing only:** Use this app only for research and testing. We are not responsible for any funds lost or locked.
+
 A Rust graphical Bitcoin wallet that talks to a Blockstream Jade over USB
-serial, or to an emulated Jade over TCP. The Jade holds the keys and signs. This app holds only public keys.
+serial, Bluetooth Low Energy, or an emulated Jade over TCP. The Jade holds the keys and signs. This app holds only public keys.
 
 It runs on Linux, Windows and macOS, and as a phone app on
 [Android](docs/android.md).

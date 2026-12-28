@@ -3,6 +3,8 @@ layout: page
 title: Android
 ---
 
+> **Research & testing only:** Use this app only for research and testing. We are not responsible for any funds lost or locked.
+
 Jade Wallet for Android has the functions of the desktop app on a phone
 screen. It uses the same wallet code, so both apps make the same wallets, and
 a descriptor backup from one opens in the other.
@@ -14,12 +16,11 @@ a descriptor backup from one opens in the other.
 ## What you need
 
 - Android 8.0 or later.
-- A Blockstream Jade that is already set up, and a **USB-C data cable**. The
-  phone must support USB OTG (host mode), as most do. Some phones have a
-  switch for it in their settings.
+- A Blockstream Jade that is already set up, connected either over **Bluetooth
+  Low Energy** (on BLE-capable Jade firmware) or with a **USB-C data cable**
+  (the phone must support USB OTG / host mode, as most do).
 
-Bluetooth is not supported. As on the desktop, you can also use an
-[emulated Jade](emulator.md) over TCP.
+As on the desktop, you can also use an [emulated Jade](emulator.md) over TCP.
 
 ## Install
 
@@ -104,10 +105,12 @@ This is for testing only, see the [emulator page](emulator.md).
 
 ## Permissions
 
-The app asks for network access only. Android asks separately about each USB
-device. There are no ads, accounts or tracking. The network is used for your
-Electrum or Esplora server, the PIN server of the Jade, and mempush.com if you
-press its button.
+The app uses network access (for your Electrum or Esplora server, the Jade PIN
+server, and mempush.com if you press its button). For a USB Jade, Android asks
+separately about each USB device. For a Bluetooth Jade, Android asks for
+Bluetooth permission when you scan (on Android 8–11, Android also requires
+location permission to return Bluetooth scan results; the app does not read or
+store your location). There are no ads, accounts or tracking.
 
 ## Problems
 
@@ -118,6 +121,7 @@ press its button.
 | *Android needs your permission* | Press **Connect & unlock Jade** again and allow the device. |
 | *timed out waiting for Jade reply after 10s* | Unplug the Jade, wait until it has started, plug it in and connect again. |
 | *The Jade was unplugged* | Check the cable and connect again. The wallet is still open. |
+| *No Bluetooth Jade found* | Enable Bluetooth on the Jade (requires BLE firmware, not `NORADIO`) and press **Scan**. On first connection, confirm the 6-digit pairing code shown on both screens. |
 
 More under [Troubleshooting](troubleshooting.md).
 

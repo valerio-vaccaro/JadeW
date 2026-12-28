@@ -1,6 +1,7 @@
 // No console window next to the app on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use jade_wallet::ble::{self, BleDevice};
 use jade_wallet::demo;
 use jade_wallet::jade::{self, Device};
 
@@ -58,6 +59,26 @@ fn setup_style(ctx: &egui::Context) {
 
 /// App version, from Cargo.toml.
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// Research/testing disclaimer shown in the interface.
+const RESEARCH_NOTICE: &str = "Use this app only for research and testing. We are not responsible for any funds lost or locked.";
+
+fn warning_banner(ui: &mut egui::Ui, title: &str, body: &str) {
+    let inner_width = (ui.available_width() - 28.0).max(0.0);
+    egui::Frame::none()
+        .fill(AMBER.gamma_multiply(0.14))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::same(12.0))
+        .stroke(Stroke::new(1.0_f32, AMBER.gamma_multiply(0.65)))
+        .show(ui, |ui| {
+            if inner_width.is_finite() {
+                ui.set_min_width(inner_width);
+            }
+            ui.label(RichText::new(format!("{} {title}", icon::WARNING)).strong().color(AMBER).size(13.0));
+            ui.add_space(2.0);
+            ui.label(RichText::new(body).color(WHITE).size(12.5));
+        });
+    ui.add_space(10.0);
+}
 
 fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     // Stretch over the full width the parent offers, at any window size,
@@ -213,10 +234,11 @@ fn animated_progress(ui: &mut egui::Ui) {
 
 // ---------- app ----------
 
-/// How the Jade is reached: a real device on USB, or an emulator on TCP.
+/// How the Jade is reached: USB serial, Bluetooth LE, or an emulator on TCP.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Link {
     Serial,
+    Ble,
     Tcp,
 }
 
@@ -238,6 +260,12 @@ struct App {
     /// Also list serial ports that do not look like a Jade.
     all_ports: bool,
     selected_port: String,
+    ble_devices: Vec<BleDevice>,
+    selected_ble: String,
+    /// Also list BLE peripherals that do not look like a Jade.
+    all_ble: bool,
+    ble_scanning: bool,
+    ble_scan_rx: Option<Receiver<Result<Vec<BleDevice>, String>>>,
     link: Link,
     tcp_address: String,
     net: Net,
@@ -323,6 +351,19 @@ impl App {
             "--tcp" => Some(jade::DEFAULT_TCP_ADDRESS.to_string()),
             _ => a.strip_prefix("--tcp=").map(str::to_string),
         });
+        // Start with Bluetooth selected: --ble or --ble=<id-or-name>
+        let ble_arg = args.iter().find_map(|a| match a.as_str() {
+            "--ble" => Some(String::new()),
+            _ => a.strip_prefix("--ble=").map(str::to_string),
+        });
+        let link = if tcp_arg.is_some() {
+            Link::Tcp
+        } else if ble_arg.is_some() {
+            Link::Ble
+        } else {
+            Link::Serial
+        };
+        let initial_ble = ble_arg.unwrap_or_default();
         let mut app = Self {
             cmd_tx: Some(cmd_tx),
             ev_rx,
@@ -331,7 +372,20 @@ impl App {
             ports,
             all_ports: false,
             selected_port,
-            link: if tcp_arg.is_some() { Link::Tcp } else { Link::Serial },
+            ble_devices: if initial_ble.is_empty() {
+                Vec::new()
+            } else {
+                vec![BleDevice {
+                    id: initial_ble.clone(),
+                    name: initial_ble.clone(),
+                    rssi: None,
+                }]
+            },
+            selected_ble: initial_ble,
+            all_ble: false,
+            ble_scanning: false,
+            ble_scan_rx: None,
+            link,
             tcp_address: tcp_arg.unwrap_or_else(|| jade::DEFAULT_TCP_ADDRESS.to_string()),
             net: Net::Mainnet,
             addr_kind: AddrKind::NativeSegwit,
@@ -378,13 +432,25 @@ impl App {
             choose_coins: false,
             chosen: HashSet::new(),
             demo,
-            log: vec!["Ready. Open a saved wallet, or add a new one from a Jade over USB or an emulated Jade over TCP.".to_string()],
+            log: vec![
+                format!("NOTICE: {RESEARCH_NOTICE}"),
+                "Ready. Open a saved wallet, or add a new one from a Jade over USB, Bluetooth, or an emulated Jade over TCP.".to_string(),
+            ],
         };
         if !demo {
             app.send_cmd(Command::ListSaved);
+            if app.link == Link::Ble && app.selected_ble.is_empty() {
+                app.start_ble_scan();
+            }
         } else {
             app.ports = vec!["/dev/ttyACM0".to_string()];
             app.selected_port = "/dev/ttyACM0".to_string();
+            app.ble_devices = vec![BleDevice {
+                id: "Jade 123456".to_string(),
+                name: "Jade 123456".to_string(),
+                rssi: Some(-52),
+            }];
+            app.selected_ble = "Jade 123456".to_string();
             app.log = vec!["Opening /dev/ttyACM0 on Signet …".to_string()];
             for event in demo::events() {
                 app.apply(event);
@@ -516,10 +582,12 @@ impl App {
     }
 
     /// Device string for [`jade::JadeClient::connect`], or `None` while the
-    /// chosen link has no usable port or address.
+    /// chosen link has no usable port, Bluetooth device, or address.
     fn device(&self) -> Option<String> {
         match self.link {
             Link::Serial => (!self.selected_port.is_empty()).then(|| self.selected_port.clone()),
+            Link::Ble => (!self.selected_ble.is_empty())
+                .then(|| format!("{}{}", jade::BLE_PREFIX, self.selected_ble)),
             Link::Tcp => jade::parse_tcp_address(&self.tcp_address)
                 .ok()
                 .map(|a| format!("{}{a}", jade::TCP_PREFIX)),
@@ -529,21 +597,104 @@ impl App {
     fn link_picker(&mut self, ui: &mut egui::Ui) {
         let editable = !self.connected && !self.busy;
         ui.label(RichText::new("Jade connection").color(MUTED).size(12.0));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (link, label) in [
-                (Link::Serial, format!("{} USB serial", icon::USB)),
+                (Link::Serial, format!("{} USB", icon::USB)),
+                (Link::Ble, format!("{} Bluetooth", icon::BLUETOOTH)),
                 (Link::Tcp, format!("{} Emulator (TCP)", icon::NETWORK)),
             ] {
                 if choice_pill(ui, editable, self.link == link, &label) {
+                    let switching_to_ble = self.link != Link::Ble && link == Link::Ble;
                     self.link = link;
+                    if switching_to_ble && self.ble_devices.is_empty() && !self.ble_scanning && !self.demo {
+                        self.start_ble_scan();
+                    }
                 }
             }
         });
         ui.add_space(4.0);
         match self.link {
             Link::Serial => self.serial_picker(ui),
+            Link::Ble => self.ble_picker(ui, editable),
             Link::Tcp => self.tcp_picker(ui, editable),
         }
+    }
+
+    fn start_ble_scan(&mut self) {
+        if self.ble_scanning || self.demo {
+            return;
+        }
+        self.ble_scanning = true;
+        let all = self.all_ble;
+        self.log.push("Scanning for Bluetooth Jades …".to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ble_scan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = ble::scan_devices(ble::DEFAULT_SCAN_DURATION, all).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+    }
+
+    fn ble_picker(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ui.label(RichText::new("Bluetooth Jade").color(MUTED).size(12.0));
+        let selected_label = self
+            .ble_devices
+            .iter()
+            .find(|d| d.id == self.selected_ble)
+            .map(BleDevice::display_label)
+            .unwrap_or_else(|| {
+                if self.selected_ble.is_empty() {
+                    "(no device)".to_string()
+                } else {
+                    self.selected_ble.clone()
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(editable && !self.ble_scanning, |ui| {
+                egui::ComboBox::from_id_salt("ble_device")
+                    .width((ui.available_width() - 48.0).max(80.0))
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        for d in &self.ble_devices {
+                            ui.selectable_value(&mut self.selected_ble, d.id.clone(), d.display_label());
+                        }
+                    });
+            });
+            if self.ble_scanning {
+                ui.spinner();
+            } else if ui
+                .add_enabled(editable, egui::Button::new(icon::ARROWS_CLOCKWISE))
+                .on_hover_text("Scan for Bluetooth Jades")
+                .clicked()
+            {
+                self.start_ble_scan();
+            }
+        });
+        if ui
+            .add_enabled(editable && !self.ble_scanning, egui::Checkbox::new(&mut self.all_ble, "Show all Bluetooth devices"))
+            .on_hover_text("For a Jade with a custom Bluetooth name")
+            .changed()
+        {
+            self.start_ble_scan();
+        }
+        if self.ble_scanning {
+            ui.label(RichText::new("Scanning for nearby Bluetooth Jades…").color(MUTED).size(12.0));
+        } else if self.ble_devices.is_empty() {
+            ui.label(
+                RichText::new(if self.all_ble {
+                    "No Bluetooth device found. Turn on Bluetooth and scan again."
+                } else {
+                    "No Bluetooth Jade found. Enable Bluetooth on the Jade and scan again."
+                })
+                .color(AMBER)
+                .size(12.0),
+            );
+        }
+        ui.label(
+            RichText::new("First connection: confirm the 6-digit pairing code if prompted, or pair the Jade in your system Bluetooth settings.")
+                .color(MUTED)
+                .size(11.5),
+        );
     }
 
     /// List the ports again, and keep the selected one if it is still there.
@@ -613,6 +764,34 @@ impl App {
     fn poll_events(&mut self) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             self.apply(ev);
+        }
+        if let Some(rx) = &self.ble_scan_rx {
+            match rx.try_recv() {
+                Ok(Ok(devices)) => {
+                    self.ble_scanning = false;
+                    self.ble_scan_rx = None;
+                    let count = devices.len();
+                    self.ble_devices = devices;
+                    if !self.ble_devices.iter().any(|d| d.id == self.selected_ble) {
+                        self.selected_ble = self.ble_devices.first().map(|d| d.id.clone()).unwrap_or_default();
+                    }
+                    self.log.push(if count == 0 {
+                        "Bluetooth scan finished: no Jade found.".to_string()
+                    } else {
+                        format!("Bluetooth scan finished: found {count} device(s).")
+                    });
+                }
+                Ok(Err(e)) => {
+                    self.ble_scanning = false;
+                    self.ble_scan_rx = None;
+                    self.log.push(format!("ERROR: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ble_scanning = false;
+                    self.ble_scan_rx = None;
+                }
+            }
         }
         if self.log.len() > 300 {
             self.log.drain(..100);
@@ -903,6 +1082,7 @@ impl App {
         ui.label(RichText::new("Add a new wallet").size(22.0).strong().color(WHITE));
         ui.label(RichText::new("Except for the server, these settings cannot change once the wallet exists. If unsure, keep the defaults.").color(MUTED));
         ui.add_space(8.0);
+        warning_banner(ui, "Research & testing only", RESEARCH_NOTICE);
         card(ui, "1 · NETWORK", |ui| {
             self.network_picker(ui, editable);
             ui.label(RichText::new(if self.net.is_mainnet() {
@@ -1034,6 +1214,7 @@ impl App {
 impl App {
     /// What the app does and how to start, while no wallet is open.
     fn welcome(&mut self, ui: &mut egui::Ui) {
+        warning_banner(ui, "Research & testing only", RESEARCH_NOTICE);
         ui.label(RichText::new("How this wallet works").size(22.0).strong().color(WHITE));
         ui.label(RichText::new("The Jade holds your keys. This app shows the wallet and prepares payments.").color(MUTED));
         ui.add_space(8.0);
@@ -1715,8 +1896,13 @@ impl App {
                     if !server_ok {
                         ui.label(RichText::new("Correct the server under Advanced.").color(AMBER).size(11.5));
                     }
-                    let can = !self.busy && self.device().is_some() && lock.is_ok() && server_ok;
-                    if ui.add_enabled(can, primary_button(&format!("{} Connect & unlock Jade", icon::PLUG))).clicked() {
+                    let can = !self.busy
+                        && !(self.link == Link::Ble && self.ble_scanning)
+                        && self.device().is_some()
+                        && lock.is_ok()
+                        && server_ok;
+                    let connect_icon = if self.link == Link::Ble { icon::BLUETOOTH } else { icon::PLUG };
+                    if ui.add_enabled(can, primary_button(&format!("{connect_icon} Connect & unlock Jade"))).clicked() {
                         if let Ok(timelock) = lock {
                             self.connect(timelock);
                         }
@@ -2029,7 +2215,7 @@ impl eframe::App for App {
             self.initiate_shutdown();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.busy {
+        if self.busy || self.ble_scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         self.header(ctx);

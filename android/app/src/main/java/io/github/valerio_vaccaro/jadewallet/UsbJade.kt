@@ -103,11 +103,19 @@ class UsbJades(private val context: Context, private val changed: () -> Unit) {
     }
 }
 
+/** A byte link to a Jade (USB serial or Bluetooth LE), bridged over a socket pair. */
+interface JadeLink {
+    /** The descriptor for the Rust library, which then owns it. */
+    fun detachFd(): Int
+    /** Hangs up on both sides. True the first time. */
+    fun close(): Boolean
+}
+
 /**
  * Carries bytes between the USB port and a socket. The Rust library has the
  * other end of the socket and speaks the Jade protocol. Either side can hang up.
  */
-class UsbLink(private val port: UsbSerialPort, private val lost: (UsbLink) -> Unit) : SerialInputOutputManager.Listener {
+class UsbLink(private val port: UsbSerialPort, private val lost: (UsbLink) -> Unit) : JadeLink, SerialInputOutputManager.Listener {
     private val closed = AtomicBoolean()
     private val ours: ParcelFileDescriptor
     private val theirs: ParcelFileDescriptor
@@ -125,7 +133,7 @@ class UsbLink(private val port: UsbSerialPort, private val lost: (UsbLink) -> Un
     }
 
     /** The descriptor for the library, which then owns it. */
-    fun detachFd(): Int = theirs.detachFd()
+    override fun detachFd(): Int = theirs.detachFd()
 
     private fun writeToUsb() {
         val fromRust = FileInputStream(ours.fileDescriptor)
@@ -159,7 +167,7 @@ class UsbLink(private val port: UsbSerialPort, private val lost: (UsbLink) -> Un
     }
 
     /** Hangs up on both sides. True the first time. */
-    fun close(): Boolean {
+    override fun close(): Boolean {
         if (!closed.compareAndSet(false, true)) return false
         // Wakes up both the library and the thread above.
         runCatching { Os.shutdown(ours.fileDescriptor, OsConstants.SHUT_RDWR) }

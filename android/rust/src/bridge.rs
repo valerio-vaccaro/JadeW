@@ -5,7 +5,10 @@ use bdk_wallet::bitcoin::OutPoint;
 use serde_json::{json, Value};
 use std::os::unix::net::UnixStream;
 
-use jade_wallet::jade::{is_loopback_address, parse_tcp_address, Device, DEFAULT_TCP_ADDRESS, JADE_USB_IDS, TCP_PREFIX};
+use jade_wallet::jade::{
+    is_loopback_address, parse_tcp_address, Device, DEFAULT_TCP_ADDRESS, JADE_BLE_RX_CHAR_UUID,
+    JADE_BLE_SERVICE_UUID, JADE_BLE_TX_CHAR_UUID, JADE_USB_IDS, TCP_PREFIX,
+};
 use jade_wallet::server::Backend;
 use jade_wallet::timelock::{format_unix_time, CoinStatus, LockMode, Timelock};
 use jade_wallet::wallet::{wallet_path_string, AddrKind, CoinChoice, Net, WalletSpec};
@@ -58,8 +61,10 @@ pub fn command(text: &str, usb: Option<UnixStream>) -> Result<Command> {
     Ok(match string(&v, "c")? {
         "connect" => {
             let timelock = timelock(&v)?;
+            let is_ble = v["transport"].as_str() == Some("ble");
             Command::Connect {
                 device: match usb {
+                    Some(stream) if is_ble => Device::BleStream(stream),
                     Some(stream) => Device::Stream(stream),
                     None => Device::Name(format!("{TCP_PREFIX}{}", parse_tcp_address(string(&v, "tcp")?)?)),
                 },
@@ -222,6 +227,11 @@ pub fn options() -> Value {
         "hints": LOCK_MODES.into_iter().map(|(id, mode)| (id.to_string(), mode.hint().into())).collect::<serde_json::Map<_, _>>(),
         "tcp": DEFAULT_TCP_ADDRESS,
         "usb": JADE_USB_IDS.map(|(vendor, product)| json!([vendor, product])),
+        "ble": {
+            "service": JADE_BLE_SERVICE_UUID,
+            "rx": JADE_BLE_RX_CHAR_UUID,
+            "tx": JADE_BLE_TX_CHAR_UUID,
+        },
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
@@ -288,6 +298,9 @@ mod tests {
         let locked = connect(json!({ "lockMode": "blocks", "lockText": "144" }));
         let Command::Connect { device: Device::Stream(_), kind: AddrKind::NativeSegwit, timelock: Some(Timelock::RelativeBlocks(144)), .. } =
             command(&locked.to_string(), Some(usb)).unwrap() else { panic!() };
+        let (ble, _ble_peer) = UnixStream::pair().unwrap();
+        let Command::Connect { device: Device::BleStream(_), .. } =
+            command(&connect(json!({ "transport": "ble" })).to_string(), Some(ble)).unwrap() else { panic!() };
         for bad in [json!({ "lockMode": "blocks" }), json!({ "account": 101 }), json!({ "net": "regtest" }), json!({ "tcp": "" })] {
             assert!(command(&connect(bad.clone()).to_string(), None).is_err(), "{bad}");
         }

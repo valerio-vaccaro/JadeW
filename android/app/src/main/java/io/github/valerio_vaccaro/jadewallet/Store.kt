@@ -16,6 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.UUID
 
 class App : Application() {
     lateinit var store: Store
@@ -32,6 +33,12 @@ data class Choice(val id: String, val name: String)
 data class Output(val address: String = "", val amount: String = "")
 
 enum class Tab { Overview, Receive, Send, Coins, Activity }
+
+enum class LinkMode(val id: String, val label: String) {
+    Usb("usb", "USB"),
+    Ble("ble", "Bluetooth"),
+    Tcp("tcp", "Emulator (TCP)"),
+}
 
 private const val MAX_BACKUP_BYTES = 64 * 1024
 
@@ -81,14 +88,21 @@ class Store(private val context: Context) {
         private set
 
     // Jade connection.
-    var overTcp by mutableStateOf(false)
+    var linkMode by mutableStateOf(LinkMode.Usb)
     var tcpAddress by mutableStateOf("")
     var allUsb by mutableStateOf(false)
     var usbDevices by mutableStateOf(emptyList<UsbDevice>())
         private set
     var usbDevice by mutableStateOf<UsbDevice?>(null)
+    var allBle by mutableStateOf(false)
+    var bleScanning by mutableStateOf(false)
+        private set
+    var bleDevices by mutableStateOf(emptyList<BleDeviceInfo>())
+        private set
+    var bleDevice by mutableStateOf<BleDeviceInfo?>(null)
     private val usb: UsbJades
-    private var link: UsbLink? = null
+    private val ble: BleJades
+    private var link: JadeLink? = null
 
     // New wallet, server and restore forms.
     var net by mutableStateOf("mainnet")
@@ -126,8 +140,16 @@ class Store(private val context: Context) {
         tcpAddress = options.getString("tcp")
         val ids = options.getJSONArray("usb")
         jadeIds = List(ids.length()) { ids.getJSONArray(it).run { getInt(0) to getInt(1) } }.toSet()
+        val bleUuids = options.getJSONObject("ble")
+        ble = BleJades(
+            context,
+            UUID.fromString(bleUuids.getString("service")),
+            UUID.fromString(bleUuids.getString("rx")),
+            UUID.fromString(bleUuids.getString("tx")),
+        )
         usb = UsbJades(context, ::refreshUsb)
         refreshUsb()
+        log.add("NOTICE: Use this app only for research and testing. We are not responsible for any funds lost or locked.")
         log.add("Ready. Open a saved wallet, or add a new one from a Jade.")
         // Left over if the app was stopped during a backup.
         backupFolder().deleteRecursively()
@@ -236,6 +258,9 @@ class Store(private val context: Context) {
         } else {
             send("disconnect")
         }
+        ble.stopScan()
+        bleScanning = false
+        link?.close()
         link = null
         jade = null
         wallet = null
@@ -363,6 +388,44 @@ class Store(private val context: Context) {
         usbDevice = usbDevices.find { it.deviceName == usbDevice?.deviceName } ?: usbDevices.firstOrNull()
     }
 
+    fun blePermissions(): Array<String> = ble.requiredPermissions()
+    fun hasBlePermissions(): Boolean = ble.hasPermissions()
+    fun isBluetoothAvailable(): Boolean = ble.isAvailable()
+    fun isBluetoothEnabled(): Boolean = ble.isEnabled()
+
+    fun startBleScan() {
+        if (demo) {
+            notice = "This is sample data. Close it to use a real wallet."
+            return
+        }
+        error = null
+        bleScanning = true
+        addLog("Scanning for Bluetooth Jades …")
+        ble.startScan(
+            all = allBle,
+            onUpdate = { devices ->
+                bleDevices = devices
+                bleDevice = devices.find { it.address == bleDevice?.address } ?: devices.firstOrNull()
+            },
+            onDone = { err ->
+                bleScanning = false
+                if (err != null) {
+                    fail(err)
+                } else {
+                    addLog(
+                        if (bleDevices.isEmpty()) "Bluetooth scan finished: no Jade found."
+                        else "Bluetooth scan finished: found ${bleDevices.size} device(s).",
+                    )
+                }
+            },
+        )
+    }
+
+    fun stopBleScan() {
+        ble.stopScan()
+        bleScanning = false
+    }
+
     /** Connects to the chosen Jade, for the open wallet or to create the one in the form. */
     fun connect() {
         val server = if (wallet != null) server else check().text("server") ?: return
@@ -372,34 +435,71 @@ class Store(private val context: Context) {
             put("lockMode", if (wallet != null) "none" else lockMode).put("lockText", lockText)
             put("tcp", tcpAddress)
         }
-        if (overTcp) return send("connect", fill = command)
-        val device = usbDevice ?: return
-        usb.withPermission(device) { granted ->
-            if (!granted) return@withPermission fail("Android needs your permission to use the USB Jade.")
-            if (busy) return@withPermission
-            busy = true
-            Thread {
-                val opened = runCatching { usb.open(device) { main.post { linkLost(it) } } }
-                main.post {
-                    opened.onSuccess {
-                        link = it
-                        send("connect", it.detachFd(), command)
-                    }.onFailure {
-                        busy = false
-                        fail("cannot open the USB Jade: ${it.message}")
-                    }
+        when (linkMode) {
+            LinkMode.Tcp -> send("connect", fill = command)
+            LinkMode.Usb -> {
+                val device = usbDevice ?: return
+                usb.withPermission(device) { granted ->
+                    if (!granted) return@withPermission fail("Android needs your permission to use the USB Jade.")
+                    if (busy) return@withPermission
+                    busy = true
+                    Thread {
+                        val opened = runCatching { usb.open(device) { main.post { linkLost(it) } } }
+                        main.post {
+                            opened.onSuccess {
+                                link?.close()
+                                link = it
+                                send("connect", it.detachFd()) {
+                                    command()
+                                    put("transport", "usb")
+                                }
+                            }.onFailure {
+                                busy = false
+                                fail("cannot open the USB Jade: ${it.message}")
+                            }
+                        }
+                    }.start()
                 }
-            }.start()
+            }
+            LinkMode.Ble -> {
+                val device = bleDevice?.device ?: return
+                if (busy) return
+                stopBleScan()
+                error = null
+                notice = null
+                busy = true
+                addLog("Connecting to Bluetooth Jade ${bleDevice?.name.orEmpty()} …")
+                ble.open(
+                    device = device,
+                    onReady = { opened ->
+                        opened.onSuccess {
+                            link?.close()
+                            link = it
+                            send("connect", it.detachFd()) {
+                                command()
+                                put("transport", "ble")
+                            }
+                        }.onFailure {
+                            busy = false
+                            fail("cannot open the Bluetooth Jade: ${it.message}")
+                        }
+                    },
+                    onLost = { main.post { linkLost(it) } },
+                )
+            }
         }
     }
 
-    /** The cable is out. The wallet stays open as watch-only. */
-    private fun linkLost(lost: UsbLink) {
+    /** The cable is out or Bluetooth dropped. The wallet stays open as watch-only. */
+    private fun linkLost(lost: JadeLink) {
         if (link !== lost) return
         link = null
         if (jade != null) {
             jade = null
-            fail("The Jade was unplugged. Connect it again to verify addresses and sign.")
+            fail(
+                if (lost is BleLink) "The Bluetooth Jade disconnected. Connect it again to verify addresses and sign."
+                else "The Jade was unplugged. Connect it again to verify addresses and sign.",
+            )
         }
     }
 

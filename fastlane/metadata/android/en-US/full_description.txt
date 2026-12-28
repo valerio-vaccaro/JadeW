@@ -1,6 +1,8 @@
+<b>Research &amp; testing only:</b> Use this app only for research and testing. We are not responsible for any funds lost or locked.
+
 Jade Wallet is a simple Bitcoin wallet for the <a href="https://blockstream.com/jade/">Blockstream Jade</a> hardware wallet. The Jade holds the keys and signs. The app only holds public keys: it shows your coins, prepares payments and broadcasts them.
 
-<b>You need a Jade</b> that is already set up, and a USB-C data cable. The phone must support USB OTG (host mode). Bluetooth is not supported.
+<b>You need a Jade</b> that is already set up, connected over Bluetooth Low Energy or a USB-C data cable (USB OTG / host mode).
 
 <b>What it does</b>
 <ul>

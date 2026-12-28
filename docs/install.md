@@ -48,10 +48,10 @@ deletes them after some time.
   [rustup](https://www.rust-lang.org/tools/install). Cargo ships with it.
 - Git, if you want to clone the source first.
 - On Linux, a C compiler, `pkg-config`, and the development files for
-  libudev. On Debian and Ubuntu:
+  libudev and libdbus. On Debian and Ubuntu:
 
   ```sh
-  sudo apt install build-essential pkg-config libudev-dev
+  sudo apt install build-essential pkg-config libudev-dev libdbus-1-dev
   ```
 
   The app also needs a desktop session (X11 or Wayland) with OpenGL.
@@ -110,6 +110,8 @@ cargo install jade-wallet --locked
 | --- | --- |
 | `--tcp` | Select the emulator connection, at `localhost:30121` |
 | `--tcp=host:port` | Select the emulator connection at another address |
+| `--ble` | Select Bluetooth and scan for nearby Jades |
+| `--ble=id` | Select Bluetooth with a specific device id or name |
 | `--demo` | Show sample data, without a Jade |
 | `--demo --no-wallet` | Demo mode without an open wallet |
 | `--demo --new-wallet` | Demo mode with the new wallet form open |

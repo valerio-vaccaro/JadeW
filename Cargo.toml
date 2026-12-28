@@ -2,7 +2,7 @@
 name = "jade-wallet"
 version = "0.2.0"
 edition = "2021"
-description = "Graphical Bitcoin wallet: BDK watch-only wallet, Blockstream Jade signing over USB or an emulator on TCP, Electrum or Esplora sync and broadcast"
+description = "Graphical Bitcoin wallet: BDK watch-only wallet, Blockstream Jade signing over USB, Bluetooth or an emulator on TCP, Electrum or Esplora sync and broadcast"
 license = "MIT"
 authors = ["Valerio Vaccaro"]
 repository = "https://github.com/valerio-vaccaro/JadeW"
@@ -16,9 +16,11 @@ exclude = ["/docs", "/.github", "/android", "/fastlane"]
 [features]
 default = ["gui"]
 # The desktop window. The Android app in android/ uses the library without it.
-gui = ["dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:qrcode", "dep:image", "serial"]
+gui = ["dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:qrcode", "dep:image", "serial", "ble"]
 # A Jade on a serial port of this computer.
 serial = ["dep:serialport"]
+# A Jade over Bluetooth Low Energy on this computer.
+ble = ["dep:btleplug", "dep:tokio", "dep:futures", "dep:uuid"]
 
 [[bin]]
 name = "jade-wallet"
@@ -35,6 +37,10 @@ bdk_esplora = { version = "0.20", default-features = false, features = ["blockin
 bdk_file_store = "0.18"
 
 serialport = { version = "4", optional = true }
+btleplug = { version = "0.13", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"], optional = true }
+futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+uuid = { version = "1", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_cbor = "0.11"
 serde_json = "1"

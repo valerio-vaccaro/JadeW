@@ -1,23 +1,32 @@
 package io.github.valerio_vaccaro.jadewallet
 
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,9 +46,29 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
+private const val RESEARCH_NOTICE =
+    "Use this app only for research and testing. We are not responsible for any funds lost or locked."
+
+@Composable
+private fun ResearchNoticeCard() = Card(
+    colors = CardDefaults.cardColors(containerColor = Amber.copy(alpha = 0.14f), contentColor = White),
+    shape = RoundedCornerShape(14.dp),
+    border = BorderStroke(1.dp, Amber.copy(alpha = 0.65f)),
+    modifier = Modifier.fillMaxWidth(),
+) {
+    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Default.Warning, null, Modifier.size(18.dp), tint = Amber)
+            Text("Research & testing only", color = Amber, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        }
+        Note(RESEARCH_NOTICE, White)
+    }
+}
+
 /** Saved wallets, and how to start. Shown while no wallet is open. */
 @Composable
 fun HomeScreen(store: Store) {
+    ResearchNoticeCard()
     if (store.saved.isNotEmpty()) SavedWallets(store)
     Section(if (store.saved.isEmpty()) "Start here" else "") {
         if (store.saved.isEmpty()) Text("Add your first wallet. You need the Jade for this.")
@@ -122,6 +151,7 @@ fun NewWalletScreen(store: Store) {
         Text("Add a new wallet", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Note("Except for the server, these settings cannot change once the wallet exists. If unsure, keep the defaults.")
     }
+    ResearchNoticeCard()
     Section("1 · Network") {
         NetworkChoice(store)
         Note(if (store.network.mainnet) "Real bitcoin." else "Test coins without value. The Jade shows “testnet” and must allow test networks.")
@@ -213,24 +243,107 @@ private fun ServerChoice(store: Store, check: JSONObject, editable: Boolean) {
 @Composable
 private fun Connection(store: Store, check: JSONObject, started: () -> Unit = {}) {
     val editable = !store.busy
-    Choices(listOf("usb" to "USB", "tcp" to "Emulator (TCP)"), if (store.overTcp) "tcp" else "usb", editable) { store.overTcp = it == "tcp" }
-    if (store.overTcp) {
-        Field(store.tcpAddress, { store.tcpAddress = it }, "Emulator address (host:port)", problem = check.text("tcpError"), enabled = editable)
-        if (check.has("tcp")) {
-            Note("For testing only: an emulator has no secure hardware. Do not use it for real funds.", Amber)
-            if (!check.getBoolean("tcpLocal")) Note("Not on this phone: the TCP link is not encrypted or authenticated.", Amber)
+    Choices(LinkMode.entries.map { it.id to it.label }, store.linkMode.id, editable) { id ->
+        val next = LinkMode.entries.first { it.id == id }
+        if (next != LinkMode.Ble) store.stopBleScan()
+        store.linkMode = next
+    }
+    when (store.linkMode) {
+        LinkMode.Tcp -> {
+            Field(store.tcpAddress, { store.tcpAddress = it }, "Emulator address (host:port)", problem = check.text("tcpError"), enabled = editable)
+            if (check.has("tcp")) {
+                Note("For testing only: an emulator has no secure hardware. Do not use it for real funds.", Amber)
+                if (!check.getBoolean("tcpLocal")) Note("Not on this phone: the TCP link is not encrypted or authenticated.", Amber)
+            }
         }
-    } else {
-        UsbChoice(store, editable)
+        LinkMode.Usb -> UsbChoice(store, editable)
+        LinkMode.Ble -> BleChoice(store, editable)
     }
     val creating = store.wallet == null
     if (creating && check.has("lockError")) Note("Complete the timelock, or turn it off.", Amber)
-    val ready = if (store.overTcp) check.has("tcp") else store.usbDevice != null
+    val ready = when (store.linkMode) {
+        LinkMode.Tcp -> check.has("tcp")
+        LinkMode.Usb -> store.usbDevice != null
+        LinkMode.Ble -> store.bleDevice != null && !store.bleScanning
+    }
     val valid = !creating || (check.has("lock") && check.has("server"))
-    MainButton("Connect & unlock Jade", drawable(R.drawable.ic_usb), editable && ready && valid) {
+    val iconRes = if (store.linkMode == LinkMode.Ble) R.drawable.ic_bluetooth else R.drawable.ic_usb
+    MainButton("Connect & unlock Jade", drawable(iconRes), editable && ready && valid) {
         store.connect()
         started()
     }
+}
+
+@Composable
+private fun BleChoice(store: Store, editable: Boolean) {
+    val requestEnable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (store.isBluetoothEnabled()) store.startBleScan()
+    }
+    val requestPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        if (results.values.all { it }) {
+            if (store.isBluetoothEnabled()) {
+                store.startBleScan()
+            } else {
+                requestEnable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            }
+        } else {
+            store.error = "Android needs Bluetooth permission to scan for and connect to the Jade."
+        }
+    }
+    fun scan() {
+        if (!store.hasBlePermissions()) {
+            requestPermissions.launch(store.blePermissions())
+        } else if (!store.isBluetoothEnabled()) {
+            requestEnable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        } else {
+            store.startBleScan()
+        }
+    }
+
+    if (!store.isBluetoothAvailable()) {
+        Note("This phone does not support Bluetooth.", Amber)
+        return
+    }
+    if (store.bleDevices.isEmpty() && !store.bleScanning) {
+        Note(
+            if (store.allBle) "No Bluetooth device found. Turn on Bluetooth and scan again."
+            else "No Bluetooth Jade found. Enable Bluetooth on the Jade and press Scan.",
+            Amber,
+        )
+    }
+    for (device in store.bleDevices) {
+        Row(
+            Modifier.fillMaxWidth().selectable(store.bleDevice?.address == device.address, editable, Role.RadioButton) { store.bleDevice = device }.padding(vertical = 6.dp),
+            Arrangement.spacedBy(12.dp),
+            Alignment.CenterVertically,
+        ) {
+            RadioButton(store.bleDevice?.address == device.address, null, enabled = editable)
+            Column {
+                Text(device.name)
+                Note(listOfNotNull(device.address, device.rssi?.let { "$it dBm" }).joinToString(" · "))
+            }
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).toggleable(store.allBle, editable && !store.bleScanning, Role.Checkbox) {
+                store.allBle = it
+                if (store.hasBlePermissions() && store.isBluetoothEnabled()) store.startBleScan()
+            }.padding(vertical = 8.dp),
+            Arrangement.spacedBy(8.dp),
+            Alignment.CenterVertically,
+        ) {
+            Checkbox(store.allBle, null, enabled = editable && !store.bleScanning)
+            Note("Show all Bluetooth devices")
+        }
+        if (store.bleScanning) {
+            CircularProgressIndicator(Modifier.padding(end = 8.dp).size(20.dp), color = Jade, strokeWidth = 2.dp)
+            SmallButton("Stop", enabled = editable) { store.stopBleScan() }
+        } else {
+            SideButton("Scan", Icons.Default.Refresh, enabled = editable) { scan() }
+        }
+    }
+    Note("First connection: confirm the 6-digit pairing code on the phone and on the Jade.")
 }
 
 @Composable

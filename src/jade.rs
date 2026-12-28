@@ -1,5 +1,5 @@
-//! Blockstream Jade client over USB serial, or over TCP for an emulated
-//! Jade (the QEMU firmware build listens on port 30121).
+//! Blockstream Jade client over USB serial, Bluetooth Low Energy (BLE), or
+//! over TCP for an emulated Jade (the QEMU firmware build listens on port 30121).
 //!
 //! Protocol: CBOR RPC messages, roughly JSON-RPC shaped:
 //!   request:  {"id": "1", "method": "...", "params": {...}}
@@ -99,23 +99,35 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(180);
 /// connection instead of hanging until [`REPLY_TIMEOUT`].
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Device names with this prefix are TCP addresses, anything else is a
-/// serial port. Same convention as Blockstream's `jadepy` client.
+/// Device names with this prefix are TCP addresses.
 pub const TCP_PREFIX: &str = "tcp:";
+/// Device names with this prefix are Bluetooth Low Energy peripheral IDs.
+pub const BLE_PREFIX: &str = "ble:";
 /// TCP port the Jade QEMU emulator listens on.
 pub const DEFAULT_TCP_PORT: u16 = 30121;
 pub const DEFAULT_TCP_ADDRESS: &str = "localhost:30121";
 /// How long one read blocks before the reply deadline is checked again.
-const READ_POLL: Duration = Duration::from_millis(200);
+pub(crate) const READ_POLL: Duration = Duration::from_millis(200);
+
+/// Bluetooth Low Energy (Nordic UART Service) UUIDs exposed by Blockstream Jade.
+pub const JADE_BLE_SERVICE_UUID: &str = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+/// Host-to-Jade write characteristic (NUS RX).
+pub const JADE_BLE_RX_CHAR_UUID: &str = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+/// Jade-to-Host indicate/notify characteristic (NUS TX).
+pub const JADE_BLE_TX_CHAR_UUID: &str = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 
 /// Where to find a Jade.
 pub enum Device {
-    /// A serial port name, or `tcp:host:port` for an emulated Jade.
+    /// A serial port name, `tcp:host:port` for an emulated Jade, or `ble:<id>`
+    /// for a Bluetooth Jade.
     Name(String),
-    /// A byte link that is already open. Android gives apps no serial port, so
-    /// there the app drives the USB chip and passes the bytes through a socket.
+    /// A USB byte link that is already open. Android gives apps no serial port,
+    /// so there the app drives the USB chip and passes the bytes through a socket.
     #[cfg(unix)]
     Stream(std::os::unix::net::UnixStream),
+    /// A Bluetooth byte link that is already open (used by Android BLE GATT).
+    #[cfg(unix)]
+    BleStream(std::os::unix::net::UnixStream),
 }
 
 impl std::fmt::Display for Device {
@@ -124,6 +136,8 @@ impl std::fmt::Display for Device {
             Device::Name(name) => f.write_str(name),
             #[cfg(unix)]
             Device::Stream(_) => f.write_str("the USB Jade"),
+            #[cfg(unix)]
+            Device::BleStream(_) => f.write_str("the Bluetooth Jade"),
         }
     }
 }
@@ -371,15 +385,32 @@ pub struct JadeClient {
 
 impl JadeClient {
     /// Open `device` and run the `get_version_info` handshake. `device` is
-    /// a serial port name, or `tcp:host:port` for an emulated Jade.
+    /// a serial port name, `ble:<id>` for a Bluetooth Jade, or `tcp:host:port`
+    /// for an emulated Jade.
     pub fn connect(device: &str) -> Result<Self> {
-        Self::handshake(match device.strip_prefix(TCP_PREFIX) {
-            Some(address) => Box::new(open_tcp(address)?),
+        let transport: Box<dyn Transport> = if let Some(address) = device.strip_prefix(TCP_PREFIX) {
+            Box::new(open_tcp(address)?)
+        } else if let Some(ble_id) = device.strip_prefix(BLE_PREFIX) {
+            #[cfg(feature = "ble")]
+            {
+                Box::new(crate::ble::open_ble(ble_id)?)
+            }
+            #[cfg(not(feature = "ble"))]
+            {
+                let _ = ble_id;
+                bail!("this build cannot open the Bluetooth device {device}");
+            }
+        } else {
             #[cfg(feature = "serial")]
-            None => Box::new(open_serial(device)?),
+            {
+                Box::new(open_serial(device)?)
+            }
             #[cfg(not(feature = "serial"))]
-            None => bail!("this build cannot open the serial port {device}"),
-        })
+            {
+                bail!("this build cannot open the serial port {device}");
+            }
+        };
+        Self::handshake(transport)
     }
 
     /// Like [`JadeClient::connect`], for any kind of device.
@@ -391,6 +422,12 @@ impl JadeClient {
                 stream.set_read_timeout(Some(READ_POLL))?;
                 stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
                 Self::handshake(Box::new(SocketLink(stream, "the USB connection to the Jade was lost")))
+            }
+            #[cfg(unix)]
+            Device::BleStream(stream) => {
+                stream.set_read_timeout(Some(READ_POLL))?;
+                stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+                Self::handshake(Box::new(SocketLink(stream, "the Bluetooth connection to the Jade was lost")))
             }
         }
     }
@@ -994,6 +1031,37 @@ mod tests {
         let start = Instant::now();
         assert!(client.refresh_state().is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn talks_over_a_ble_stream() {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let jade = std::thread::spawn(move || {
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 256]);
+            let request = loop {
+                let n = theirs.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(request) = take_message(&mut buf) {
+                    break request;
+                }
+            };
+            let state = text_map(vec![("JADE_STATE", Value::Text("READY".into()))]);
+            let reply = text_map(vec![("id", get(&request, "id").unwrap().clone()), ("result", state)]);
+            // Send in 20-byte BLE-sized chunks, then read the next request and drop.
+            let encoded = serde_cbor::to_vec(&reply).unwrap();
+            for part in encoded.chunks(20) {
+                theirs.write_all(part).unwrap();
+            }
+            let _ = theirs.read(&mut chunk);
+        });
+        let device = Device::BleStream(ours);
+        assert_eq!(device.to_string(), "the Bluetooth Jade");
+        let mut client = JadeClient::open(device).unwrap();
+        assert_eq!(client.jade_state(), "READY");
+        let err = client.refresh_state().unwrap_err();
+        jade.join().unwrap();
+        assert!(format!("{err:#}").contains("Bluetooth connection"), "{err:#}");
     }
 
     #[test]
