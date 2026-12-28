@@ -296,6 +296,63 @@ pub fn parse_duration(text: &str) -> Result<u64> {
     Ok(total)
 }
 
+/// Timelock choices in the new wallet form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+    None,
+    AbsoluteHeight,
+    AbsoluteTime,
+    RelativeBlocks,
+    RelativeTime,
+}
+
+impl LockMode {
+    pub fn is_absolute(self) -> bool {
+        matches!(self, LockMode::AbsoluteHeight | LockMode::AbsoluteTime)
+    }
+
+    pub fn is_relative(self) -> bool {
+        matches!(self, LockMode::RelativeBlocks | LockMode::RelativeTime)
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            LockMode::None => "",
+            LockMode::AbsoluteHeight => "Block height, e.g. 1000000",
+            LockMode::AbsoluteTime => "Epoch, or 2027-12-31 12:00",
+            LockMode::RelativeBlocks => "Blocks, 1 to 65535",
+            LockMode::RelativeTime => "Seconds, or 90d, 12h",
+        }
+    }
+
+    pub fn parse(self, text: &str) -> Result<Option<Timelock>> {
+        let number = || text.trim().parse::<u32>().map_err(|_| anyhow!("enter a whole number"));
+        Ok(Some(match self {
+            LockMode::None => return Ok(None),
+            LockMode::AbsoluteHeight => Timelock::absolute_height(number()?)?,
+            LockMode::AbsoluteTime => Timelock::absolute_time(parse_time(text)?)?,
+            LockMode::RelativeBlocks => Timelock::relative_blocks(number()?)?,
+            LockMode::RelativeTime => Timelock::relative_seconds(parse_duration(text)?)?,
+        }))
+    }
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Estimated release as a date and the time left.
+pub fn release_text(estimate: u64, now: u64) -> String {
+    if estimate <= now {
+        "any time now, sync to check".to_string()
+    } else {
+        format!("~{} (in about {})", format_unix_time(estimate), format_duration(estimate - now))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

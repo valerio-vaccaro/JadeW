@@ -1,0 +1,22 @@
+Jade Wallet is a simple Bitcoin wallet for the <a href="https://blockstream.com/jade/">Blockstream Jade</a> hardware wallet. The Jade holds the keys and signs. The app only holds public keys: it shows your coins, prepares payments and broadcasts them.
+
+<b>You need a Jade</b> that is already set up, and a USB-C data cable. The phone must support USB OTG (host mode). Bluetooth is not supported.
+
+<b>What it does</b>
+<ul>
+<li>Shows the balance, coins and transactions, also without the Jade</li>
+<li>Shows receive addresses with a QR code and verifies them on the Jade screen</li>
+<li>Builds payments with several outputs, a fee of your choice and coin control, and signs them on the Jade</li>
+<li>Legacy, Nested SegWit, Native SegWit and Taproot accounts, with subaccounts</li>
+<li>Optional timelocks: until a block or date, or for some time after each coin confirms</li>
+<li>Saved wallets, and backup and restore of the wallet descriptor</li>
+<li>Mainnet, Testnet v3, Testnet v4 and Signet</li>
+<li>Your choice of Electrum or Esplora server</li>
+</ul>
+
+<b>Privacy</b>
+No accounts, ads or tracking. The server you choose for sync sees your addresses, so use one you trust. To unlock, the Jade needs its PIN server, by default the one of Blockstream. Transactions go to mempush.com only if you press its button.
+
+A timelock cannot be undone, and a timelocked wallet needs a descriptor backup in addition to the recovery phrase. Read the <a href="https://valerio-vaccaro.github.io/JadeW/wallet.html#timelocked-wallets">wallet guide</a> first.
+
+This is an independent project, not made or endorsed by Blockstream.

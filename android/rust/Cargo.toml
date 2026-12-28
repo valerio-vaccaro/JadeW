@@ -1,0 +1,27 @@
+[package]
+name = "jade-wallet-android"
+version = "0.2.0"
+edition = "2021"
+description = "JNI bridge between the Android app and the Jade Wallet library"
+license = "MIT"
+publish = false
+
+[lib]
+name = "jadewallet"
+crate-type = ["cdylib"]
+
+[dependencies]
+jade-wallet = { path = "../..", default-features = false }
+bdk_wallet = "1.2"
+anyhow = "1"
+jni = { version = "0.21", default-features = false }
+qrcode = { version = "0.14", default-features = false }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+# Not part of the desktop crate.
+[workspace]

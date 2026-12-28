@@ -53,7 +53,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libudev-dev
+          sudo apt-get install -y pkg-config libudev-dev
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -118,10 +118,16 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  android:
+    name: Android
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/android.yml
+    secrets: inherit
+
   release:
     name: Publish release
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -26,7 +26,7 @@ Jade.
 **The Jade rejects the network.** A Jade used on mainnet must allow test
 networks before it accepts Testnet or Signet.
 
-For emulator problems, see [Emulator](emulator.md#problems).
+For a phone, see [Android](android.md#problems). For emulator problems, see [Emulator](emulator.md#problems).
 
 ## Sync
 

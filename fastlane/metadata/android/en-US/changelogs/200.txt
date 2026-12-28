@@ -1,0 +1,5 @@
+First version for Android, with the functions of the desktop app:
+- Blockstream Jade over USB, or an emulated Jade over TCP
+- Watch-only wallets, receive addresses verified on the Jade, signing and broadcast
+- Coin control, timelocks, saved wallets and descriptor backups
+- Electrum and Esplora servers

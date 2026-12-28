@@ -1,0 +1,32 @@
+Categories:
+  - Wallet
+License: MIT
+AuthorName: Valerio Vaccaro
+SourceCode: https://github.com/valerio-vaccaro/JadeW
+IssueTracker: https://github.com/valerio-vaccaro/JadeW/issues
+Changelog: https://github.com/valerio-vaccaro/JadeW/blob/HEAD/CHANGELOG.md
+
+AutoName: Jade Wallet
+
+RepoType: git
+Repo: https://github.com/valerio-vaccaro/JadeW.git
+
+Builds:
+  - versionName: 0.2.0
+    versionCode: 200
+    commit: REPLACE_WITH_COMMIT_HASH
+    subdir: android/app
+    sudo:
+      - apt-get update
+      - apt-get install -y gcc libc6-dev rustup
+    gradle:
+      - yes
+    prebuild:
+      - cd ../rust
+      - cargo fetch --locked
+    ndk: 28.2.13676358
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^[0-9.]+$
+CurrentVersion: 0.2.0
+CurrentVersionCode: 200

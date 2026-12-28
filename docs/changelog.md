@@ -6,6 +6,19 @@ title: Changelog
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- [Android app](https://valerio-vaccaro.github.io/JadeW/android.html) with the
+  functions of the desktop app, for a Jade on the USB port of a phone or an
+  emulated Jade over TCP. An APK is part of each release, and the files for
+  F-Droid are in the repository.
+
+### Changed
+
+- The Linux app no longer needs OpenSSL, which it linked but never used.
+
 ## [0.1.2] - 2026-12-26
 
 ### Added
@@ -105,6 +118,7 @@ First release.
   outputs, and broadcast.
 - Demo mode with sample data (`--demo`).
 
+[0.2.0]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.2.0
 [0.1.2]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.2
 [0.1.1]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.1
 [0.1.0]: https://github.com/valerio-vaccaro/JadeW/releases/tag/0.1.0

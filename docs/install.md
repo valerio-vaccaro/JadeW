@@ -3,7 +3,9 @@ layout: page
 title: Install
 ---
 
-Current version: 0.1.2.
+Current version: 0.2.0.
+
+This page is about computers. For phones, see [Android](android.md).
 
 ## Download a binary
 
@@ -15,6 +17,7 @@ Get the file for your system from the
 | Linux, x86-64 | `jade-wallet-<version>-linux-x86_64.tar.gz` | Extract, then run `./jade-wallet` |
 | Windows, x86-64 | `jade-wallet-<version>-windows-x86_64.zip` | Extract, then open `jade-wallet.exe` |
 | macOS 11 or later, Apple silicon and Intel | `jade-wallet-<version>-macos-universal.zip` | Extract, then open `Jade Wallet.app` |
+| Android 8.0 or later | `jade-wallet-<version>-android.apk` | See [Android](android.md#install) |
 
 Check the download against `SHA256SUMS` from the same page:
 
@@ -31,8 +34,8 @@ system warns you the first time:
 - **macOS**: try to open the app once, then choose **Open Anyway** in
   **System Settings → Privacy & Security**.
 
-The Linux binary needs glibc 2.35 or later (Ubuntu 22.04, Debian 12), OpenSSL
-3 and libudev. For a USB Jade it also needs the `dialout` group, see below.
+The Linux binary needs glibc 2.35 or later (Ubuntu 22.04, Debian 12) and
+libudev. For a USB Jade it also needs the `dialout` group, see below.
 
 Builds of the latest `main` are under
 [Actions → Build](https://github.com/valerio-vaccaro/JadeW/actions/workflows/build.yml):
@@ -45,10 +48,10 @@ deletes them after some time.
   [rustup](https://www.rust-lang.org/tools/install). Cargo ships with it.
 - Git, if you want to clone the source first.
 - On Linux, a C compiler, `pkg-config`, and the development files for
-  OpenSSL and libudev. On Debian and Ubuntu:
+  libudev. On Debian and Ubuntu:
 
   ```sh
-  sudo apt install build-essential pkg-config libssl-dev libudev-dev
+  sudo apt install build-essential pkg-config libudev-dev
   ```
 
   The app also needs a desktop session (X11 or Wayland) with OpenGL.
@@ -95,7 +98,7 @@ Useful variations:
 
 ## Install from crates.io
 
-Once version 0.1.2 is published on crates.io, this is enough:
+Once version 0.2.0 is published on crates.io, this is enough:
 
 ```sh
 cargo install jade-wallet --locked

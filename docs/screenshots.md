@@ -5,6 +5,8 @@ title: Screenshots
 
 The [interface page](interface.md) explains every control.
 
+For the phone app, see [Android](android.md).
+
 ## First start
 
 ![Overview tab without a wallet, explaining how the wallet works](screenshots/welcome.png)

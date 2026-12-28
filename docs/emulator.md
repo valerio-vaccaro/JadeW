@@ -57,6 +57,8 @@ Or choose **Emulator (TCP)** under *Jade connection* in the right panel.
 
 Everything after that works as with a USB Jade.
 
+On a phone, see [Android](android.md#emulated-jade) for the address.
+
 ### Address format
 
 | You type | Connects to |

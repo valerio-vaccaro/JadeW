@@ -108,7 +108,27 @@ pub const DEFAULT_TCP_ADDRESS: &str = "localhost:30121";
 /// How long one read blocks before the reply deadline is checked again.
 const READ_POLL: Duration = Duration::from_millis(200);
 
-/// Byte link to a Jade: a serial port or a TCP socket.
+/// Where to find a Jade.
+pub enum Device {
+    /// A serial port name, or `tcp:host:port` for an emulated Jade.
+    Name(String),
+    /// A byte link that is already open. Android gives apps no serial port, so
+    /// there the app drives the USB chip and passes the bytes through a socket.
+    #[cfg(unix)]
+    Stream(std::os::unix::net::UnixStream),
+}
+
+impl std::fmt::Display for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Device::Name(name) => f.write_str(name),
+            #[cfg(unix)]
+            Device::Stream(_) => f.write_str("the USB Jade"),
+        }
+    }
+}
+
+/// Byte link to a Jade: a serial port or a socket.
 trait Transport: Read + Write + Send {}
 impl<T: Read + Write + Send + ?Sized> Transport for T {}
 
@@ -149,23 +169,23 @@ pub fn is_loopback_address(address: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// TCP link. A socket read of 0 bytes means the peer closed it, so report
-/// that as an error instead of waiting for the reply timeout.
-struct TcpLink(TcpStream);
+/// Socket link. A read of 0 bytes means the peer closed it, so report that
+/// as an error instead of waiting for the reply timeout.
+struct SocketLink<T>(T, &'static str);
 
-impl Read for TcpLink {
+impl<T: Read> Read for SocketLink<T> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self.0.read(buf)? {
             0 if !buf.is_empty() => Err(std::io::Error::new(
                 ErrorKind::UnexpectedEof,
-                "the Jade closed the TCP connection",
+                self.1,
             )),
             n => Ok(n),
         }
     }
 }
 
-impl Write for TcpLink {
+impl<T: Write> Write for SocketLink<T> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.write(buf)
     }
@@ -174,7 +194,7 @@ impl Write for TcpLink {
     }
 }
 
-fn open_tcp(address: &str) -> Result<TcpLink> {
+fn open_tcp(address: &str) -> Result<SocketLink<TcpStream>> {
     let address = parse_tcp_address(address)?;
     let mut last_error = None;
     // "localhost" can resolve to both ::1 and 127.0.0.1: try each one.
@@ -187,7 +207,7 @@ fn open_tcp(address: &str) -> Result<TcpLink> {
                 stream.set_nodelay(true).ok();
                 stream.set_read_timeout(Some(READ_POLL))?;
                 stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-                return Ok(TcpLink(stream));
+                return Ok(SocketLink(stream, "the Jade closed the TCP connection"));
             }
             Err(e) => last_error = Some(e),
         }
@@ -200,6 +220,7 @@ fn open_tcp(address: &str) -> Result<TcpLink> {
     }
 }
 
+#[cfg(feature = "serial")]
 fn open_serial(port_name: &str) -> Result<Box<dyn serialport::SerialPort>> {
     let port = serialport::new(port_name, BAUD_RATE)
         .timeout(READ_POLL)
@@ -215,7 +236,7 @@ fn open_serial(port_name: &str) -> Result<Box<dyn serialport::SerialPort>> {
 
 /// USB vendor and product ids of Jade devices, as in Blockstream's `jadepy`.
 /// They belong to the USB chip, so other boards with that chip match too.
-const JADE_USB_IDS: [(u16, u16); 6] = [
+pub const JADE_USB_IDS: [(u16, u16); 6] = [
     (0x10c4, 0xea60),
     (0x1a86, 0x55d4),
     (0x0403, 0x6001),
@@ -224,11 +245,13 @@ const JADE_USB_IDS: [(u16, u16); 6] = [
     (0x303a, 0x1001),
 ];
 
+#[cfg(feature = "serial")]
 fn may_be_jade(port: &serialport::SerialPortType) -> bool {
     matches!(port, serialport::SerialPortType::UsbPort(usb) if JADE_USB_IDS.contains(&(usb.vid, usb.pid)))
 }
 
 /// Serial ports that may be a Jade, or with `all` every serial port.
+#[cfg(feature = "serial")]
 pub fn available_ports(all: bool) -> Vec<String> {
     serialport::available_ports()
         .unwrap_or_default()
@@ -350,10 +373,29 @@ impl JadeClient {
     /// Open `device` and run the `get_version_info` handshake. `device` is
     /// a serial port name, or `tcp:host:port` for an emulated Jade.
     pub fn connect(device: &str) -> Result<Self> {
-        let port: Box<dyn Transport> = match device.strip_prefix(TCP_PREFIX) {
+        Self::handshake(match device.strip_prefix(TCP_PREFIX) {
             Some(address) => Box::new(open_tcp(address)?),
+            #[cfg(feature = "serial")]
             None => Box::new(open_serial(device)?),
-        };
+            #[cfg(not(feature = "serial"))]
+            None => bail!("this build cannot open the serial port {device}"),
+        })
+    }
+
+    /// Like [`JadeClient::connect`], for any kind of device.
+    pub fn open(device: Device) -> Result<Self> {
+        match device {
+            Device::Name(name) => Self::connect(&name),
+            #[cfg(unix)]
+            Device::Stream(stream) => {
+                stream.set_read_timeout(Some(READ_POLL))?;
+                stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+                Self::handshake(Box::new(SocketLink(stream, "the USB connection to the Jade was lost")))
+            }
+        }
+    }
+
+    fn handshake(port: Box<dyn Transport>) -> Result<Self> {
         let mut client = Self {
             port,
             rx_buf: Vec::new(),
@@ -674,6 +716,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "serial")]
     #[test]
     fn only_jade_usb_ids_are_listed() {
         use serialport::{SerialPortType, UsbPortInfo};
@@ -922,6 +965,32 @@ mod tests {
         let mut client = JadeClient::connect(&device).unwrap();
         assert_eq!(client.jade_state(), "READY");
         // The fake closed the socket: fail at once, not after the timeout.
+        let start = Instant::now();
+        assert!(client.refresh_state().is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn talks_over_an_open_stream() {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let jade = std::thread::spawn(move || {
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 256]);
+            let request = loop {
+                let n = theirs.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(request) = take_message(&mut buf) {
+                    break request;
+                }
+            };
+            let state = text_map(vec![("JADE_STATE", Value::Text("LOCKED".into()))]);
+            let reply = text_map(vec![("id", get(&request, "id").unwrap().clone()), ("result", state)]);
+            theirs.write_all(&serde_cbor::to_vec(&reply).unwrap()).unwrap();
+        });
+        let mut client = JadeClient::open(Device::Stream(ours)).unwrap();
+        assert_eq!(client.jade_state(), "LOCKED");
+        jade.join().unwrap();
+        // The cable is out: fail at once, not after the timeout.
         let start = Instant::now();
         assert!(client.refresh_state().is_err());
         assert!(start.elapsed() < Duration::from_secs(5));

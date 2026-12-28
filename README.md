@@ -3,6 +3,9 @@
 A Rust graphical Bitcoin wallet that talks to a Blockstream Jade over USB
 serial, or to an emulated Jade over TCP. The Jade holds the keys and signs. This app holds only public keys.
 
+It runs on Linux, Windows and macOS, and as a phone app on
+[Android](docs/android.md).
+
 Documentation: <https://valerio-vaccaro.github.io/JadeW/>
 
 ![Overview tab](https://raw.githubusercontent.com/valerio-vaccaro/JadeW/main/docs/screenshots/overview.png)
@@ -44,15 +47,15 @@ for the Jade protocol.
 
 ## Download
 
-Binaries for Linux, Windows and macOS are on the
+Binaries for Linux, Windows and macOS, and an APK for Android, are on the
 [releases page](https://github.com/valerio-vaccaro/JadeW/releases). See
 [how to install them](docs/install.md#download-a-binary) and the
 [changelog](CHANGELOG.md).
 
 ## Build and run
 
-You need Rust. On Linux you also need the OpenSSL and libudev development
-files (`libssl-dev` and `libudev-dev` on Debian and Ubuntu), and access to
+You need Rust. On Linux you also need the libudev development
+files (`libudev-dev` on Debian and Ubuntu), and access to
 the serial device. Your user
 usually must be in the `dialout` group for `/dev/ttyUSB*` or
 `/dev/ttyACM*`.
@@ -70,6 +73,18 @@ CARGO_HOME=/tmp/cargo-home cargo run --release
 To install the `jade-wallet` binary with Cargo instead of running it
 from the source tree, see
 [Installing via Cargo](docs/install.md).
+
+## Android
+
+The app in [android/](android) has the same functions, for a Jade on the USB
+port of a phone:
+
+```sh
+cd android && ./build.sh    # APK in android/dist/
+```
+
+See the [Android guide](docs/android.md) for how to use and build it, and
+[android/fdroid](android/fdroid/README.md) for F-Droid.
 
 ## Emulated Jade over TCP
 
@@ -122,7 +137,7 @@ cargo run -- --demo --tab=send
 For a description of every window area and for installation with
 Cargo, see the documentation site sources in [docs/](docs/index.md):
 [interface](docs/interface.md), [install](docs/install.md),
-[wallet guide](docs/wallet.md), [emulator](docs/emulator.md),
+[Android](docs/android.md), [wallet guide](docs/wallet.md), [emulator](docs/emulator.md),
 [screenshots](docs/screenshots.md) and
 [troubleshooting](docs/troubleshooting.md). The same pages are published with
 GitHub Pages from the `docs/` folder.
@@ -222,13 +237,17 @@ that counts to the new value after a sync.
 
 ## Layout
 
-- `src/main.rs` — egui window and a worker thread that owns the Jade and wallet.
+- `src/main.rs` — the egui window.
+- `src/worker.rs` — worker thread that owns the Jade and wallet, for the desktop and Android apps.
+- `src/demo.rs` — sample data for the demo mode.
 - `src/jade.rs` — Jade CBOR client over serial or TCP: version, unlock, xpub, address, `sign_psbt`.
 - `src/wallet.rs` — BDK wallet: descriptors, sync, PSBT build, finalize, broadcast.
 - `src/server.rs` — Electrum or Esplora: default servers, URL checks, Electrum client.
 - `src/mempush.rs` — broadcast through mempush.com.
 - `src/timelock.rs` — timelock rules and release time estimates.
 - `src/saved.rs` — saved wallets and descriptor backups.
+- `android/` — Android app: Kotlin interface in `app/`, JNI bridge to the crate in `rust/`.
+- `fastlane/` — texts and pictures for F-Droid.
 - `tests/emulator.rs` — end-to-end test against a Jade emulator.
 
 ## License

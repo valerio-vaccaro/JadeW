@@ -5,9 +5,10 @@ title: Jade Wallet
 
 A Rust graphical Bitcoin wallet that talks to a Blockstream Jade over
 USB serial, or to an emulated Jade over TCP. The Jade holds the keys and signs. This app holds only
-public keys.
+public keys. It runs on Linux, Windows and macOS, and on
+[Android phones](android.md).
 
-[Install](install.md) · [Interface](interface.md) ·
+[Install](install.md) · [Android](android.md) · [Interface](interface.md) ·
 [Wallet guide](wallet.md) · [Emulator](emulator.md) ·
 [Screenshots](screenshots.md) · [Troubleshooting](troubleshooting.md)
 
@@ -58,7 +59,7 @@ jade-wallet --tcp
 See [Install](install.md) for the system packages you need, and the
 [wallet guide](wallet.md) for networks, address types and security.
 
-Version 0.1.2 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
+Version 0.2.0 ([changelog](changelog.md)). Author: Valerio Vaccaro. Source:
 [github.com/valerio-vaccaro/JadeW](https://github.com/valerio-vaccaro/JadeW).
 License: MIT. See [LICENSE](https://github.com/valerio-vaccaro/JadeW/blob/main/LICENSE)
 in the repository.

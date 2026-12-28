@@ -1,0 +1,5 @@
+# Pinned, so that F-Droid and everyone else builds the same library.
+[toolchain]
+channel = "1.91.0"
+profile = "minimal"
+targets = ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"]
